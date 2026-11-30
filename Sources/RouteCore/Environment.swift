@@ -13,11 +13,18 @@ public struct DeviceInfo: Equatable, Sendable, Identifiable {
     public var sampleRate: Double
     /// One of Crosspoint's own virtual microphones (either side of the pair).
     public var isCrosspointBus: Bool
+    /// The device's own output volume, 0...1: the one the volume keys move.
+    /// `nil` when the device has no volume control (many displays).
+    public var volume: Double?
+    public var isMuted: Bool
 
     public var id: String { uid }
 
     public init(uid: String, name: String, kind: DeviceKind = .other, inputChannels: Int = 0,
-                outputChannels: Int = 0, sampleRate: Double = 48_000, isCrosspointBus: Bool = false) {
+                outputChannels: Int = 0, sampleRate: Double = 48_000, isCrosspointBus: Bool = false,
+                volume: Double? = nil, isMuted: Bool = false) {
+        self.volume = volume
+        self.isMuted = isMuted
         self.uid = uid
         self.name = name
         self.kind = kind

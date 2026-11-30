@@ -14,9 +14,15 @@ enum Layout {
     static let sectionHeight: CGFloat = 28
     static let cell: CGFloat = 40
     static let sourceWidth: CGFloat = 322
-    static let headerHeight: CGFloat = 168
     static let corner: CGFloat = 22
     static let pin: CGFloat = 16
+    /// Column names are set at this angle and cut off beyond this length.
+    static let labelAngle: Double = 45
+    static let labelLength: CGFloat = 150
+    /// Height of the icon and meter under a column name.
+    static let columnFoot: CGFloat = 46
+    /// The header is never shorter than the corner's own controls need.
+    static let minimumHeader: CGFloat = 96
 }
 
 extension Animation {
@@ -171,6 +177,7 @@ struct MuteButton: View {
                 .background(Circle().fill(hovering ? Color.hoverFill : .clear))
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .onHover { hovering = $0 }
         .help(muted ? "Unmute" : "Mute")
     }
@@ -195,6 +202,7 @@ struct ToolButton: View {
                     .fill(hovering || active ? Color.hoverFill : .clear))
         }
         .buttonStyle(.plain)
+        .focusable(false)
         .onHover { hovering = $0 }
         .help(help)
     }

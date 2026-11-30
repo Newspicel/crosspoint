@@ -31,9 +31,17 @@ final class StatusItemController: NSObject {
     private var outsideClickMonitor: Any?
     private var showAttempts = 0
     private var contentSize: CGSize = .zero
+    private var layoutScheduled = false
+    /// Where the panel hangs while it is open: the icon's centre, the edge
+    /// under the menu bar, and the screen to stay inside. Captured when the
+    /// panel opens, so the panel cannot wander while its content resizes.
+    private var anchor: (x: CGFloat, top: CGFloat, bounds: NSRect)?
 
-    init(model: AppModel) {
+    private let openSetup: () -> Void
+
+    init(model: AppModel, openSetup: @escaping () -> Void) {
         self.model = model
+        self.openSetup = openSetup
         super.init()
 
         if let button = statusItem.button {
@@ -48,7 +56,16 @@ final class StatusItemController: NSObject {
             model: model,
             close: { [weak self] in self?.hide() },
             quit: { NSApp.terminate(nil) },
+            openSetup: { [weak self] in
+                self?.hide()
+                self?.openSetup()
+            },
             onSizeChange: { [weak self] size in self?.contentSizeChanged(size) }))
+        // The panel is sized by `layoutPanel` alone. Left to its defaults the
+        // hosting view also resizes the window through Auto Layout, which
+        // keeps the bottom edge in place and lets the panel sink.
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
 
         // Liquid glass behind the content. A little of the window colour is
         // mixed in so text stays readable over a busy desktop in both modes.
@@ -60,6 +77,9 @@ final class StatusItemController: NSObject {
         }
         glass.contentView = hosting
         panel.contentView = glass
+        panel.delegate = self
+        // Measure the content once now, so the first open already knows its size.
+        hosting.layoutSubtreeIfNeeded()
     }
 
     /// The menu bar glyph: a small pin matrix with one diagonal connected.
@@ -95,6 +115,7 @@ final class StatusItemController: NSObject {
         let menu = NSMenu()
         menu.addItem(withTitle: isVisible ? "Hide Crosspoint" : "Show Crosspoint",
                      action: #selector(togglePanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Setup Guide…", action: #selector(showSetup), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Crosspoint", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -102,14 +123,21 @@ final class StatusItemController: NSObject {
         statusItem.menu = nil
     }
 
+    @objc private func showSetup() {
+        hide()
+        openSetup()
+    }
+
     @objc private func togglePanel() {
         isVisible ? hide() : show()
     }
 
     func show() {
-        // Right after launch macOS has not placed the icon yet; wait for it,
-        // or the panel would open in the wrong spot.
-        if (statusItem.button?.window?.frame.height ?? 0) == 0, showAttempts < 20 {
+        // Right after launch macOS has not placed the icon yet and the content
+        // has not been measured; wait for both, or the panel would open in
+        // the wrong spot or at the wrong size.
+        let iconPlaced = (statusItem.button?.window?.frame.height ?? 0) > 0
+        if !iconPlaced || contentSize == .zero, showAttempts < 20 {
             showAttempts += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.show() }
             return
@@ -117,7 +145,8 @@ final class StatusItemController: NSObject {
         showAttempts = 0
         guard !panel.isVisible else { return }
         model.panelVisibilityChanged(true)
-        layoutPanel(animated: false)
+        anchor = currentAnchor()
+        layoutPanel()
         panel.alphaValue = 0
         let target = panel.frame
         panel.setFrame(target.offsetBy(dx: 0, dy: 8), display: false)
@@ -160,28 +189,58 @@ final class StatusItemController: NSObject {
 
     private func contentSizeChanged(_ size: CGSize) {
         contentSize = size
-        if panel.isVisible { layoutPanel(animated: true) }
+        scheduleLayout()
     }
 
-    /// Hangs the panel under the menu bar icon, kept inside the screen.
-    private func layoutPanel(animated: Bool) {
+    /// Several size changes can arrive in one pass (a page switch reports
+    /// more than one); place the panel once, after they have settled.
+    private func scheduleLayout() {
+        guard panel.isVisible, !layoutScheduled else { return }
+        layoutScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.layoutScheduled = false
+            if self.panel.isVisible { self.layoutPanel() }
+        }
+    }
+
+    private func currentAnchor() -> (x: CGFloat, top: CGFloat, bounds: NSRect) {
+        let buttonFrame = statusItem.button?.window?.frame
+        let screen = statusItem.button?.window?.screen
+            ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+            ?? NSScreen.main
+        let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        if let buttonFrame, buttonFrame.height > 0 {
+            return (buttonFrame.midX, buttonFrame.minY - 6, bounds)
+        }
+        return (bounds.maxX - 40, bounds.maxY - 6, bounds)
+    }
+
+    /// Hangs the panel under the menu bar icon, kept inside the screen. The
+    /// top edge is what stays fixed: the panel grows and shrinks downwards.
+    private func layoutPanel() {
         var size = contentSize
         if size.width < 1 || size.height < 1 {
             hosting.layoutSubtreeIfNeeded()
             size = hosting.fittingSize
         }
         guard size.width > 0, size.height > 0 else { return }
+        let anchor = anchor ?? currentAnchor()
 
-        let buttonFrame = statusItem.button?.window?.frame
-        let screen = statusItem.button?.window?.screen ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        size.height = min(size.height, anchor.top - anchor.bounds.minY - 8)
+        var x = anchor.x - size.width / 2
+        x = min(max(x, anchor.bounds.minX + 8), anchor.bounds.maxX - size.width - 8)
+        let frame = NSRect(x: x.rounded(), y: (anchor.top - size.height).rounded(),
+                           width: size.width.rounded(), height: size.height.rounded())
+        if frame != panel.frame {
+            panel.setFrame(frame, display: true)
+        }
+    }
+}
 
-        let anchorX = buttonFrame?.midX ?? visible.maxX - size.width / 2 - 12
-        let top = (buttonFrame?.minY ?? visible.maxY) - 6
-        var x = anchorX - size.width / 2
-        x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
-        let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
-        guard frame != panel.frame else { return }
-        panel.setFrame(frame, display: true, animate: animated && panel.isVisible)
+extension StatusItemController: NSWindowDelegate {
+    /// If anything else resizes the panel, put it back under the icon.
+    func windowDidResize(_ notification: Notification) {
+        scheduleLayout()
     }
 }

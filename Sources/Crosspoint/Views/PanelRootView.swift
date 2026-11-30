@@ -10,6 +10,7 @@ struct PanelRootView: View {
     @Bindable var model: AppModel
     var close: () -> Void
     var quit: () -> Void
+    var openSetup: () -> Void = {}
     /// Reports the size the content wants, so the panel can follow it.
     var onSizeChange: (CGSize) -> Void = { _ in }
 
@@ -29,7 +30,6 @@ struct PanelRootView: View {
                     }
                     .frame(maxHeight: 660)
                 }
-                .transition(.opacity)
             case .settings:
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
@@ -41,14 +41,18 @@ struct PanelRootView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    SettingsView(model: model)
+                    SettingsView(model: model, openSetup: openSetup)
                 }
-                .transition(.opacity)
             }
         }
         .fixedSize()
         .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange($0) }
-        .animation(.easeInOut(duration: 0.16), value: page)
+        // Pinned to the top while the panel catches up with a new size, so
+        // nothing slides when a page is taller or shorter than the last.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea()
+        // No keyboard-focus highlight on the first button when the panel opens.
+        .focusEffectDisabled()
         .onExitCommand(perform: close)
     }
 }

@@ -64,6 +64,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func primaryFollowsPriorityAndFallsThroughWhenDeviceDies() {
         var state = RoutingState()
         state.outputPriority = ["airpods", "focusrite", "speakers"]
+        state.enforceDefaultOutput = true
         state.updateSource(spotify) { $0.volume = 0.8 }
         var world = environment()
         #expect(plan(state, world, spotify)?.routes.first?.deviceUID == "airpods")
@@ -88,6 +89,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func primaryPlusExplicitSameDeviceIsNotDoubled() {
         var state = RoutingState()
         state.outputPriority = ["speakers"]
+        state.enforceDefaultOutput = true
         state.toggleRoute(from: spotify, kind: .app, to: .device("speakers"))
         var world = environment()
         world.defaultOutputUID = "airpods"   // so the app has to be replayed by us
@@ -95,8 +97,29 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(source?.routes == [RoutePlan(deviceUID: "speakers", gain: 1)])
     }
 
+    @Test func withoutEnforcementPrimaryIsTheSystemDefault() {
+        // The volume keys act on the system default, so that is where
+        // "Primary" has to play, whatever the list says.
+        var state = RoutingState()
+        state.outputPriority = ["airpods", "focusrite", "speakers"]
+        state.inputPriority = ["airpods", "builtin-mic"]
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        #expect(resolved.primaryOutputUID == "speakers")
+        #expect(resolved.primaryInputUID == "builtin-mic")
+        #expect(plan(state, environment(), spotify)?.managed == false)
+    }
+
+    @Test func systemDefaultOnAVirtualMicDoesNotBecomePrimaryMic() {
+        var state = RoutingState()
+        state.inputPriority = ["airpods", "builtin-mic"]
+        var world = environment()
+        world.defaultInputUID = "CrosspointMic:0"
+        #expect(Resolver.resolve(state: state, environment: world).primaryInputUID == "airpods")
+    }
+
     @Test func appOnNonDefaultPrimaryIsManaged() {
         var state = RoutingState()
+        state.enforceDefaultOutput = true
         state.outputPriority = ["airpods"]
         let source = plan(state, environment(), spotify)
         #expect(source?.managed == true)
@@ -115,6 +138,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func primaryMicNeverResolvesToVirtualMic() {
         var state = RoutingState()
         state.inputPriority = ["CrosspointMic:0", "airpods", "builtin-mic"]
+        state.enforceDefaultInput = true
         let resolved = Resolver.resolve(state: state, environment: environment())
         #expect(resolved.primaryInputUID == "airpods")
     }
@@ -154,6 +178,85 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         state.updateDestination(.primaryOutput) { $0.muted = true }
         let routes = plan(state, environment(), spotify)?.routes
         #expect(routes == [RoutePlan(deviceUID: "airpods", gain: 0.5), RoutePlan(deviceUID: "speakers", gain: 0)])
+    }
+}
+
+@Suite struct DisabledDeviceTests {
+    let spotify = EndpointID.app("com.spotify.client")
+
+    @Test func disabledOutputIsNeverPrimaryEvenAtTheTopOfTheList() {
+        var state = RoutingState()
+        state.outputPriority = ["airpods", "focusrite", "speakers"]
+        state.enforceDefaultOutput = true
+        state.setEnabled(false, uid: "airpods", input: false)
+        #expect(Resolver.resolve(state: state, environment: environment()).primaryOutputUID == "focusrite")
+    }
+
+    @Test func routeToADisabledOutputGoesDormantAndReturnsWhenEnabled() {
+        var state = RoutingState()
+        state.toggleRoute(from: spotify, kind: .app, to: .device("airpods"))
+        state.setEnabled(false, uid: "airpods", input: false)
+        // Only the system default is left, so the app is not even captured.
+        #expect(plan(state, environment(), spotify)?.managed == false)
+        state.setEnabled(true, uid: "airpods", input: false)
+        #expect(plan(state, environment(), spotify)?.routes.map(\.deviceUID) == ["airpods", "speakers"])
+    }
+
+    @Test func systemDefaultIsMovedOffADisabledOutputWithoutEnforcement() {
+        var state = RoutingState()
+        state.outputPriority = ["focusrite", "speakers", "airpods"]
+        state.setEnabled(false, uid: "speakers", input: false)   // the current system default
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        #expect(state.enforceDefaultOutput == false)
+        #expect(resolved.desiredDefaultOutputUID == "focusrite")
+    }
+
+    @Test func enabledDefaultIsLeftAloneWithoutEnforcement() {
+        var state = RoutingState()
+        state.outputPriority = ["focusrite", "speakers"]
+        state.setEnabled(false, uid: "airpods", input: false)
+        #expect(Resolver.resolve(state: state, environment: environment()).desiredDefaultOutputUID == nil)
+    }
+
+    @Test func disabledInputIsNotRecordedAndNotPrimary() {
+        var state = RoutingState()
+        state.inputPriority = ["airpods", "builtin-mic"]
+        state.toggleRoute(from: .device("airpods"), kind: .input, to: .device("speakers"))
+        state.setEnabled(false, uid: "airpods", input: true)
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        #expect(resolved.primaryInputUID == "builtin-mic")
+        #expect(!resolved.sources.contains { $0.id == .device("airpods") })
+        // The same device stays usable as an output.
+        #expect(Resolver.primaryOutput(state: state, environment: environment()) != nil)
+        #expect(state.isEnabled("airpods", input: false))
+    }
+
+    @Test func systemDefaultIsMovedOffADisabledInput() {
+        var state = RoutingState()
+        state.inputPriority = ["builtin-mic", "airpods"]
+        state.setEnabled(false, uid: "builtin-mic", input: true)   // the current system default
+        #expect(Resolver.resolve(state: state, environment: environment()).desiredDefaultInputUID == "airpods")
+    }
+
+    @Test func nothingIsRequestedWhenEveryDeviceIsDisabled() {
+        var state = RoutingState()
+        for uid in ["speakers", "airpods", "focusrite"] { state.setEnabled(false, uid: uid, input: false) }
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        #expect(resolved.primaryOutputUID == nil)
+        #expect(resolved.desiredDefaultOutputUID == nil)
+    }
+
+    @Test func documentsFromBeforeThisSettingStillLoad() throws {
+        let old = """
+        {"enforceDefaultInput":true,"enforceDefaultOutput":false,"destinations":{},
+         "inputPriority":["m"],"outputPriority":["a","b"],
+         "sources":{"app:x":{"volume":0.5,"muted":false,"channelMode":"stereo","hidden":false}}}
+        """
+        let state = try JSONDecoder().decode(RoutingState.self, from: Data(old.utf8))
+        #expect(state.outputPriority == ["a", "b"])
+        #expect(state.enforceDefaultInput)
+        #expect(state.settings(for: .app("x")).volume == 0.5)
+        #expect(state.disabledOutputs.isEmpty && state.disabledInputs.isEmpty)
     }
 }
 

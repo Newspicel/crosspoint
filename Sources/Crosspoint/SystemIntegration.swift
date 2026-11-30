@@ -55,9 +55,10 @@ enum SystemIntegration {
 
     /// Copies the driver into the system and restarts the audio daemon.
     /// macOS asks for an administrator password; nothing runs without it.
-    static func installDriver() -> String? {
+    /// Returns an error message, or `nil` on success or when cancelled.
+    static func installDriver() async -> String? {
         guard let source = bundledDriver else { return "This build does not contain the driver." }
-        return runPrivileged("""
+        return await runPrivileged("""
         /bin/rm -rf '\(installedDriverPath)' && \
         /bin/mkdir -p /Library/Audio/Plug-Ins/HAL && \
         /bin/cp -R '\(source.path)' '\(installedDriverPath)' && \
@@ -66,21 +67,43 @@ enum SystemIntegration {
         """)
     }
 
-    static func uninstallDriver() -> String? {
-        runPrivileged("/bin/rm -rf '\(installedDriverPath)' && /usr/bin/killall coreaudiod")
+    static func uninstallDriver() async -> String? {
+        await runPrivileged("/bin/rm -rf '\(installedDriverPath)' && /usr/bin/killall coreaudiod")
     }
 
-    private static func runPrivileged(_ command: String) -> String? {
+    /// Runs a shell command as administrator through the system's own
+    /// password dialog. Off the main thread, so the app stays responsive
+    /// while the dialog is up.
+    private static func runPrivileged(_ command: String) async -> String? {
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let script = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")
-        var error: NSDictionary?
-        script?.executeAndReturnError(&error)
-        guard let error else { return nil }
-        // -128: the user cancelled the password prompt.
-        if (error[NSAppleScript.errorNumber] as? Int) == -128 { return nil }
-        return error[NSAppleScript.errorMessage] as? String ?? "The command failed."
+        let script = "do shell script \"\(escaped)\" with administrator privileges"
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-e", script]
+                let errors = Pipe()
+                process.standardError = errors
+                process.standardOutput = Pipe()
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(returning: error.localizedDescription)
+                    return
+                }
+                let data = errors.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                guard process.terminationStatus != 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                // -128: the password dialog was cancelled. Not an error.
+                continuation.resume(returning: message.contains("-128") ? nil : (message.isEmpty ? "The command failed." : message))
+            }
+        }
     }
 
     // MARK: Browser bridge
@@ -122,5 +145,20 @@ enum SystemIntegration {
         } catch {
             return error.localizedDescription
         }
+    }
+
+    /// Opens the browser's own extensions page, where "Load unpacked" lives.
+    static func openExtensionsPage(of browser: NativeHostInstaller.Browser) {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID),
+              let page = URL(string: "chrome://extensions")
+        else { return }
+        NSWorkspace.shared.open([page], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    // MARK: Setup guide
+
+    static var didCompleteSetup: Bool {
+        get { UserDefaults.standard.bool(forKey: "didCompleteSetup") }
+        set { UserDefaults.standard.set(newValue, forKey: "didCompleteSetup") }
     }
 }

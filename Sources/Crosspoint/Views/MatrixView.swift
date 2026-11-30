@@ -71,16 +71,38 @@ struct MatrixView: View {
         return wires
     }
 
+    /// How tall the header has to be and how far the names reach past the
+    /// last column, worked out from the names themselves. Short names give a
+    /// compact panel; nothing is reserved for names that are not there.
+    private func headerMetrics(_ columns: [DestinationColumn]) -> (height: CGFloat, overhang: CGFloat) {
+        let angle = Layout.labelAngle * .pi / 180
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        var rise: CGFloat = 0
+        var reach: CGFloat = CGFloat(columns.count) * Layout.cell
+        for (index, column) in columns.enumerated() {
+            let small = NSFont.systemFont(ofSize: 10)
+            let name = (column.name as NSString).size(withAttributes: [.font: font]).width
+            let subtitle = ((column.subtitle ?? "") as NSString).size(withAttributes: [.font: small]).width
+            let width = min(max(name, subtitle) + 2, Layout.labelLength)
+            let thickness: CGFloat = column.subtitle == nil ? 15 : 28
+            rise = max(rise, width * sin(angle) + thickness * cos(angle))
+            reach = max(reach, CGFloat(index) * Layout.cell + Layout.cell / 2 + 5 + width * cos(angle))
+        }
+        return (max(Layout.minimumHeader, rise + Layout.columnFoot + 6),
+                reach - CGFloat(columns.count) * Layout.cell + 8)
+    }
+
     var body: some View {
         let items = items
         let columns = model.columns
         let wires = wires(items: items, columns: columns)
+        let header = headerMetrics(columns)
 
         HStack(alignment: .top, spacing: 0) {
             // Sources.
             VStack(alignment: .leading, spacing: 0) {
                 Corner(model: model, openSettings: openSettings)
-                    .frame(height: Layout.headerHeight)
+                    .frame(height: header.height)
                 ForEach(items) { item in
                     switch item {
                     case .section(let title):
@@ -112,10 +134,11 @@ struct MatrixView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .bottom, spacing: 0) {
                         ForEach(columns) { column in
-                            DestinationHeader(model: model, column: column, highlighted: hover.column == column.id)
+                            DestinationHeader(model: model, column: column, height: header.height,
+                                              highlighted: hover.column == column.id)
                         }
                     }
-                    .frame(height: Layout.headerHeight)
+                    .frame(height: header.height)
 
                     ZStack(alignment: .topLeading) {
                         ForEach(wires) { wire in
@@ -136,14 +159,15 @@ struct MatrixView: View {
                         }
                     }
                 }
-                .padding(.trailing, 6)
+                .padding(.trailing, header.overhang)
             }
-            .frame(maxWidth: CGFloat(columns.count) * Layout.cell + 6)
+            .frame(maxWidth: CGFloat(columns.count) * Layout.cell + header.overhang)
         }
         .padding(.leading, 8)
         .padding(.bottom, 8)
         .animation(.gentle, value: items.map(\.id))
         .animation(.gentle, value: columns.map(\.id))
+        .animation(.gentle, value: header.height)
     }
 
     private func cell(row: SourceRow, column: DestinationColumn) -> some View {
@@ -211,28 +235,37 @@ private struct Corner: View {
     var openSettings: () -> Void
 
     var body: some View {
-        let output = model.columns.first { $0.id == .primaryOutput }
-        let input = model.inputRows.first { $0.id == .primaryInput }
+        let output = model.columns.first(where: \.isSystemDefault)
+        let input = model.inputRows.first(where: \.isSystemDefault)
 
+        // One block at the bottom of the corner, right above the first row,
+        // so the space left over sits at the top where the names lean in.
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 2) {
-                ToolButton(symbol: model.isPinned ? "pin.fill" : "pin", active: model.isPinned,
-                           help: model.isPinned ? "Close when clicking elsewhere" : "Keep open") {
-                    model.isPinned.toggle()
+            Spacer(minLength: 6)
+
+            HStack(alignment: .top, spacing: 6) {
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
+                    summaryRow("Plays on", value: output?.name ?? "No output", online: output != nil)
+                    summaryRow("Records from", value: input?.name ?? "No microphone", online: input != nil)
                 }
-                ToolButton(symbol: "gearshape", help: "Settings", action: openSettings)
-            }
-            .padding(.top, 8)
-            .padding(.leading, 2)
-
-            Spacer(minLength: 0)
-
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 5) {
-                summaryRow("Plays on", value: output?.subtitle ?? "No output", online: output?.isOnline ?? false)
-                summaryRow("Records from", value: input?.subtitle ?? "No microphone", online: input?.isOnline ?? false)
+                .padding(.top, 5)
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    ToolButton(symbol: model.isPinned ? "pin.fill" : "pin", active: model.isPinned,
+                               help: model.isPinned ? "Close when clicking elsewhere" : "Keep open") {
+                        model.isPinned.toggle()
+                    }
+                    ToolButton(symbol: "gearshape", help: "Settings", action: openSettings)
+                }
             }
             .padding(.leading, 8)
-            .padding(.bottom, 12)
+            .padding(.trailing, 6)
+            .padding(.bottom, 4)
+
+            SystemVolume(model: model)
+                .padding(.leading, 4)
+                .padding(.trailing, 8)
+                .padding(.bottom, 6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -248,6 +281,37 @@ private struct Corner: View {
                 .lineLimit(1)
                 .contentTransition(.opacity)
                 .animation(.gentle, value: value)
+        }
+    }
+}
+
+/// The Mac's own volume, the same one the volume keys and the headphones
+/// change. It moves here when they do.
+private struct SystemVolume: View {
+    var model: AppModel
+
+    var body: some View {
+        if let device = model.systemOutput {
+            HStack(spacing: 6) {
+                MuteButton(muted: device.isMuted) { model.toggleDeviceMute(uid: device.uid) }
+                    .disabled(device.volume == nil)
+                if let volume = device.volume {
+                    VolumeSlider(value: volume, level: model.meters.devices[device.uid],
+                                 muted: device.isMuted, maximum: 1) {
+                        model.setDeviceVolume($0, uid: device.uid)
+                    }
+                    .frame(height: 28)
+                    .help("System volume, \(device.name)")
+                } else {
+                    Text("\(device.name) has no volume control")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("System volume")
         }
     }
 }
@@ -304,6 +368,9 @@ private struct SourceRowView: View {
             }
             Divider()
             Button("Reset") { model.reset(row) }
+            if row.kind == .input, let uid = row.deviceUID {
+                Button("Switch off this microphone") { model.setEnabled(false, device: uid, input: true) }
+            }
         }
     }
 
@@ -384,49 +451,56 @@ private struct TabIcon: View {
 private struct DestinationHeader: View {
     var model: AppModel
     var column: DestinationColumn
+    var height: CGFloat
     var highlighted: Bool
     @State private var showingControls = false
     @State private var hovering = false
 
     var body: some View {
         let settings = model.settings(for: column)
-        let textLength = Layout.headerHeight - 46
+        let muted = settings.muted || (model.volumeDevice(for: column)?.isMuted ?? false)
         let lit = highlighted || hovering || showingControls
 
         Button {
             showingControls.toggle()
         } label: {
             VStack(spacing: 5) {
-                VStack(alignment: .leading, spacing: -1) {
-                    Text(column.name)
-                        .font(.system(size: 12, weight: lit ? .medium : .regular))
-                        .fontWidth(.condensed)
-                        .lineLimit(1)
-                    if let subtitle = column.subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 10))
-                            .fontWidth(.condensed)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                // Angled, so a name can be read without tilting the head and
+                // may run over the columns to its right.
+                Color.clear
+                    .frame(width: Layout.cell, height: height - Layout.columnFoot)
+                    .overlay(alignment: .bottomLeading) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(column.name)
+                                .font(.system(size: 12, weight: lit || column.isSystemDefault ? .medium : .regular))
+                                .lineLimit(1)
+                            if let subtitle = column.subtitle {
+                                Text(subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: Layout.labelLength, alignment: .leading)
+                        .fixedSize()
+                        .rotationEffect(.degrees(-Layout.labelAngle), anchor: .bottomLeading)
+                        .offset(x: Layout.cell / 2 + 5, y: -2)
                     }
-                }
-                .frame(width: textLength, alignment: .leading)
-                .rotationEffect(.degrees(-90))
-                .frame(width: Layout.cell, height: textLength)
 
-                Image(systemName: settings.muted ? "speaker.slash.fill" : column.symbol)
+                Image(systemName: muted ? "speaker.slash.fill" : column.symbol)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(settings.muted ? AnyShapeStyle(.red) : AnyShapeStyle(lit ? .primary : .secondary))
+                    .foregroundStyle(muted ? AnyShapeStyle(.red) : AnyShapeStyle(lit ? .primary : .secondary))
                     .contentTransition(.symbolEffect(.replace))
                     .frame(height: 18)
 
                 DestinationMeter(model: model, column: column)
                     .padding(.bottom, 6)
             }
-            .frame(width: Layout.cell, height: Layout.headerHeight, alignment: .bottom)
+            .frame(width: Layout.cell, height: height, alignment: .bottom)
             .background(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(lit ? Color.hoverFill : .clear)
+                    .frame(height: 40)
                     .padding(.horizontal, 3)
             }
             .contentShape(Rectangle())
@@ -439,6 +513,16 @@ private struct DestinationHeader: View {
         }
         .help(column.subtitle.map { "\(column.name), \($0)" } ?? column.name)
         .accessibilityLabel(column.name)
+        .contextMenu {
+            if let device = model.volumeDevice(for: column) {
+                Button(device.isMuted ? "Unmute" : "Mute") { model.toggleDeviceMute(uid: device.uid) }
+            } else {
+                Button(settings.muted ? "Unmute" : "Mute") { model.toggleMute(column) }
+            }
+            if column.isOnline, let uid = column.id.deviceUID {
+                Button("Switch off this output") { model.setEnabled(false, device: uid, input: false) }
+            }
+        }
     }
 }
 
@@ -466,16 +550,40 @@ private struct DestinationControls: View {
                     Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
-            HStack(spacing: 8) {
-                VolumeSlider(value: settings.volume, level: nil, muted: settings.muted) {
-                    model.setVolume($0, for: column)
+            if let device = model.volumeDevice(for: column), let volume = device.volume {
+                // A real device: this is its own volume, shared with the
+                // volume keys.
+                HStack(spacing: 8) {
+                    VolumeSlider(value: volume, level: nil, muted: device.isMuted, maximum: 1) {
+                        model.setDeviceVolume($0, uid: device.uid)
+                    }
+                    .frame(height: 22)
+                    MuteButton(muted: device.isMuted) { model.toggleDeviceMute(uid: device.uid) }
                 }
-                .frame(height: 22)
-                MuteButton(muted: settings.muted) { model.toggleMute(column) }
+                Text("Volume of the device itself")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                // No volume of its own (a display, a virtual mic): scale
+                // what Crosspoint sends there instead.
+                HStack(spacing: 8) {
+                    VolumeSlider(value: settings.volume, level: nil, muted: settings.muted) {
+                        model.setVolume($0, for: column)
+                    }
+                    .frame(height: 22)
+                    MuteButton(muted: settings.muted) { model.toggleMute(column) }
+                }
+                Text("Level of what Crosspoint sends here")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
             if !column.isOnline {
                 Button("Remove from matrix") { model.forget(column) }
                     .controlSize(.small)
+            } else if let uid = column.id.deviceUID {
+                Button("Switch off this output") { model.setEnabled(false, device: uid, input: false) }
+                    .controlSize(.small)
+                    .help("Hides it and stops anything from playing to it. Switch it back on in Settings.")
             }
         }
         .padding(14)

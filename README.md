@@ -9,11 +9,16 @@ every output is a column, and a click on a crosspoint connects them.
 - Volume and mute per app, with real names and icons (Minecraft, not `java`).
 - Virtual microphones that every app can record from, so you can send game
   sound, music or a mix into Discord, OBS or a call.
-- "Primary" output and microphone follow a priority list. When your
-  headphones run out of battery, sound moves to the next device and comes
-  back when they return.
-- Optionally keeps the macOS default input and output on that list, so
-  connecting headphones no longer takes over the microphone.
+- Pins on the system output follow macOS: when your headphones run out of
+  battery, sound moves to the next device and comes back when they return.
+  A pin on any other device stays on that device.
+- The Mac's own volume sits in the panel and stays in step with the volume
+  keys and the controls on your headphones.
+- Optionally keeps the macOS default input and output on your priority
+  list, so connecting headphones no longer takes over the microphone.
+- Switch any output or microphone off. It disappears from the matrix, is
+  never played to or recorded from, and macOS is moved off it if it picks
+  it as the default.
 - Volume and mute per browser tab in Chromium browsers, through a small
   extension.
 - Lives in the menu bar, starts at login, follows light and dark mode.
@@ -30,8 +35,9 @@ Scripts/build-app.sh
 open build/Crosspoint.app
 ```
 
-The first time you change a volume or a route, macOS asks for permission to
-record system audio. Microphones ask separately when you first route one.
+On first launch a short setup guide walks through the permissions, your
+devices, the virtual microphone and the browser extension. It is also in
+Settings and in the menu bar icon's right-click menu.
 
 The build signs with your first "Apple Development" certificate if you have
 one, otherwise ad hoc. With an ad hoc signature macOS asks for the

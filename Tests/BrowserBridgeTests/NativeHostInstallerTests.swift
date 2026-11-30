@@ -109,6 +109,31 @@ final class NativeHostInstallerTests: XCTestCase {
         )
     }
 
+    func testLeftoverProfilesOfRemovedBrowsersAreIgnored() throws {
+        try makeProfile("Google/Chrome")
+        try makeProfile("net.imput.helium")
+        try makeProfile("Vivaldi")   // the app is gone, its profile folder is not
+
+        let installed: Set<String> = ["com.google.Chrome", "net.imput.helium", "com.brave.Browser"]
+        let browsers = NativeHostInstaller.detectedBrowsers(applicationSupport: support,
+                                                            isInstalled: installed.contains)
+        // Brave is installed but has never been started, so it has no profile yet.
+        XCTAssertEqual(browsers.map(\.name), ["Google Chrome", "Helium"])
+
+        // Setting up only touches the browsers that are listed.
+        let written = try NativeHostInstaller.install(hostExecutable: URL(fileURLWithPath: "/bin/ls"),
+                                                      applicationSupport: support, isInstalled: installed.contains)
+        XCTAssertEqual(written.map(\.name), ["Google Chrome", "Helium"])
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: support.appendingPathComponent("Vivaldi/NativeMessagingHosts").path))
+    }
+
+    func testEveryKnownBrowserHasADistinctBundleIdentifier() {
+        let ids = NativeHostInstaller.knownBrowsers.map(\.bundleID)
+        XCTAssertEqual(Set(ids).count, ids.count)
+        XCTAssertFalse(ids.contains(""))
+    }
+
     func testEveryKnownBrowserIsDetected() throws {
         let roots = [
             "Google/Chrome", "Google/Chrome Beta", "Google/Chrome Canary", "Chromium", "net.imput.helium",

@@ -10,22 +10,23 @@ enum Snapshot {
     static func sampleModel() -> AppModel {
         var environment = RouteCore.Environment()
         environment.outputs = [
-            DeviceInfo(uid: "speakers", name: "MacBook Pro Speakers", kind: .builtIn, outputChannels: 2),
-            DeviceInfo(uid: "airpods", name: "AirPods Pro", kind: .bluetooth, outputChannels: 2),
-            DeviceInfo(uid: "scarlett", name: "Scarlett 2i2", kind: .usb, inputChannels: 2, outputChannels: 2),
+            DeviceInfo(uid: "speakers", name: "MacBook Pro Speakers", kind: .builtIn, outputChannels: 2, volume: 0.5),
+            DeviceInfo(uid: "airpods", name: "AirPods Pro", kind: .bluetooth, outputChannels: 2, volume: 0.62),
+            DeviceInfo(uid: "scarlett", name: "Scarlett 2i2", kind: .usb, inputChannels: 2, outputChannels: 2, volume: 1),
             DeviceInfo(uid: "display", name: "Studio Display", kind: .display, outputChannels: 2),
         ]
         environment.inputs = [
             DeviceInfo(uid: "mic", name: "MacBook Pro Microphone", kind: .builtIn, inputChannels: 1),
             DeviceInfo(uid: "scarlett", name: "Scarlett 2i2", kind: .usb, inputChannels: 2, outputChannels: 2),
             DeviceInfo(uid: "CrosspointMic:0", name: "Crosspoint Mic", kind: .virtual, inputChannels: 2, isCrosspointBus: true),
+            DeviceInfo(uid: "phone", name: "iPhone Microphone", kind: .other, inputChannels: 1),
         ]
         environment.buses = [
             VirtualBus(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0", name: "Crosspoint Mic"),
             VirtualBus(feedUID: "CrosspointFeed:1", microphoneUID: "CrosspointMic:1", name: "Crosspoint Mic 2"),
         ]
-        environment.defaultOutputUID = "speakers"
-        environment.defaultInputUID = "mic"
+        environment.defaultOutputUID = "airpods"
+        environment.defaultInputUID = "scarlett"
         environment.apps = [
             AppDescriptor(id: .app("com.hnc.Discord"), name: "Discord", isPlaying: true),
             AppDescriptor(id: .app("com.google.Chrome"), name: "Google Chrome", isPlaying: true),
@@ -35,7 +36,9 @@ enum Snapshot {
 
         var state = RoutingState()
         state.outputPriority = ["airpods", "scarlett", "speakers", "display"]
-        state.inputPriority = ["scarlett", "mic", "CrosspointMic:0"]
+        state.inputPriority = ["scarlett", "mic", "CrosspointMic:0", "phone"]
+        state.setEnabled(false, uid: "display", input: false)
+        state.setEnabled(false, uid: "phone", input: true)
         state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
         state.toggleRoute(from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
         state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
@@ -69,10 +72,12 @@ enum Snapshot {
         return model
     }
 
-    static func render(to url: URL, settings: Bool, dark: Bool) {
+    static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil, dark: Bool) {
         let model = sampleModel()
         let content = Group {
-            if settings {
+            if let setupStep {
+                SetupView(model: model, finish: {}, step: setupStep)
+            } else if settings {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Settings")
                         .font(.system(size: 13, weight: .semibold))
@@ -101,7 +106,7 @@ enum Snapshot {
         hosting.layoutSubtreeIfNeeded()
         // Give SwiftUI a few turns of the run loop to finish its first layout
         // and the wires' draw-in.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        RunLoop.main.run(until: Date().addingTimeInterval(1.6))
 
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
         bitmap.size = hosting.bounds.size

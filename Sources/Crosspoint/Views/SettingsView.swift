@@ -5,6 +5,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    var openSetup: () -> Void = {}
 
     @State private var launchAtLogin = SystemIntegration.launchesAtLogin
     @State private var driverInstalled = SystemIntegration.isDriverInstalled
@@ -15,13 +16,15 @@ struct SettingsView: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 general
-                priority(title: "Output priority", devices: model.outputPriority, input: false,
-                         note: "Primary follows the first connected device in this list. Drag to reorder.")
-                priority(title: "Microphone priority", devices: model.inputPriority, input: true,
-                         note: "Primary Mic uses the first connected real microphone. Put a Crosspoint Mic on top and keep the system default on it to make apps set to \"Default\" record your mix.")
+                priority(title: "Outputs", devices: model.outputPriority, input: false,
+                         note: "Pins on the system output follow macOS when it moves to another device. With \"Keep system output on the priority list\" on, that is always the first connected device here. Drag to reorder. A switched-off output is hidden, never played to, and the system output is moved off it.")
+                priority(title: "Microphones", devices: model.inputPriority, input: true,
+                         note: "The system input works the same way. A switched-off microphone is hidden, never recorded, and never becomes the system input. Put a Crosspoint Mic on top and keep the system input on the list to make apps set to \"Default\" record your mix.")
                 virtualMicrophones
                 browserTabs
                 permissions
+                Button("Run the setup guide again", action: openSetup)
+                    .controlSize(.small)
                 if let message {
                     Text(message)
                         .font(.system(size: 11.5))
@@ -31,8 +34,11 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 12)
+            .padding(.top, 4)
             .padding(.bottom, 12)
         }
+        // The soft fade macOS puts on scroll edges swallowed the first heading.
+        .scrollEdgeEffectHidden()
         .frame(width: 420)
         .frame(maxHeight: 620)
         .animation(.gentle, value: message)
@@ -62,36 +68,7 @@ struct SettingsView: View {
 
     private func priority(title: String, devices: [DeviceInfo], input: Bool, note: String) -> some View {
         SettingsGroup(title: title, note: note) {
-            if devices.isEmpty {
-                Text("No devices yet")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(12)
-            } else {
-                List {
-                    ForEach(Array(devices.enumerated()), id: \.element.uid) { index, device in
-                        PriorityRow(index: index, device: device, input: input,
-                                    available: model.isAvailable(device, input: input)) {
-                            model.removeFromPriority(device, input: input)
-                        }
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
-                    }
-                    .onMove { offsets, destination in
-                        if input {
-                            model.moveInputPriority(from: offsets, to: destination)
-                        } else {
-                            model.moveOutputPriority(from: offsets, to: destination)
-                        }
-                    }
-                }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .scrollDisabled(true)
-                .environment(\.defaultMinListRowHeight, 32)
-                .frame(height: CGFloat(devices.count) * 32 + 8)
-            }
+            DevicePriorityList(model: model, input: input)
         }
     }
 
@@ -104,13 +81,17 @@ struct SettingsView: View {
                       good: driverInstalled && model.hasVirtualMicrophones) {
                 if driverInstalled {
                     Button("Remove") {
-                        message = SystemIntegration.uninstallDriver()
-                        driverInstalled = SystemIntegration.isDriverInstalled
+                        Task {
+                            message = await SystemIntegration.uninstallDriver()
+                            driverInstalled = SystemIntegration.isDriverInstalled
+                        }
                     }
                 } else {
                     Button("Install…") {
-                        message = SystemIntegration.installDriver()
-                        driverInstalled = SystemIntegration.isDriverInstalled
+                        Task {
+                            message = await SystemIntegration.installDriver()
+                            driverInstalled = SystemIntegration.isDriverInstalled
+                        }
                     }
                     .disabled(SystemIntegration.bundledDriver == nil)
                 }
@@ -180,7 +161,51 @@ struct SettingsView: View {
     }
 }
 
-private struct ToggleRow: View {
+/// Outputs or microphones in priority order: drag to reorder, switch to
+/// turn a device off. Used in Settings and in the setup guide.
+struct DevicePriorityList: View {
+    var model: AppModel
+    var input: Bool
+
+    var body: some View {
+        let devices = input ? model.inputPriority : model.outputPriority
+        if devices.isEmpty {
+            Text("No devices yet")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .padding(12)
+        } else {
+            List {
+                ForEach(Array(devices.enumerated()), id: \.element.uid) { index, device in
+                    PriorityRow(index: index, device: device, input: input,
+                                available: model.isAvailable(device, input: input),
+                                enabled: Binding(
+                                    get: { model.isEnabled(device, input: input) },
+                                    set: { model.setEnabled($0, device: device.uid, input: input) })) {
+                        model.removeFromPriority(device, input: input)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+                }
+                .onMove { offsets, destination in
+                    if input {
+                        model.moveInputPriority(from: offsets, to: destination)
+                    } else {
+                        model.moveOutputPriority(from: offsets, to: destination)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .scrollDisabled(true)
+            .environment(\.defaultMinListRowHeight, 32)
+            .frame(height: CGFloat(devices.count) * 32 + 8)
+        }
+    }
+}
+
+struct ToggleRow: View {
     var title: String
     var detail: String?
     @Binding var isOn: Bool
@@ -229,6 +254,7 @@ private struct PriorityRow: View {
     var device: DeviceInfo
     var input: Bool
     var available: Bool
+    @Binding var enabled: Bool
     var remove: () -> Void
     @State private var hovering = false
 
@@ -246,6 +272,8 @@ private struct PriorityRow: View {
             Text(device.name)
                 .font(.system(size: 12.5))
                 .lineLimit(1)
+                .strikethrough(!enabled, color: .secondary)
+                .foregroundStyle(enabled ? .primary : .secondary)
             if !available {
                 Text("not connected")
                     .font(.system(size: 10.5))
@@ -259,12 +287,17 @@ private struct PriorityRow: View {
                 .buttonStyle(.plain)
                 .help("Forget this device")
             }
+            Toggle("Use \(device.name)", isOn: $enabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .help(enabled ? "Switch this device off" : "Switch this device on")
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }
         .frame(height: 32)
-        .opacity(available ? 1 : 0.6)
+        .opacity(available && enabled ? 1 : 0.6)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
     }

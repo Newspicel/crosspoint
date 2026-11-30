@@ -23,7 +23,11 @@ struct SourceRow: Identifiable, Equatable {
     var iconPath: String?
     var isOnline: Bool
     var isPlaying: Bool
-    /// Device this row records from (inputs) for its meter.
+    /// The microphone macOS currently uses. Its pins follow the system
+    /// input when that moves to another device.
+    var isSystemDefault = false
+    /// Device behind an input row.
+    var deviceUID: String?
     var tabs: [TabRow] = []
 }
 
@@ -45,8 +49,11 @@ struct DestinationColumn: Identifiable, Equatable {
     var subtitle: String?
     var symbol: String
     var isOnline: Bool
-    /// Device the column currently plays on, for its meter.
+    /// Device the column plays on.
     var deviceUID: String?
+    /// The output macOS currently uses. Its pins follow the system output
+    /// when that moves to another device.
+    var isSystemDefault = false
 }
 
 @MainActor @Observable
@@ -208,13 +215,53 @@ final class AppModel {
 
     // MARK: Intents
 
+    // The device macOS is using stands for two things at once: itself, and
+    // "wherever the system goes". A pin made there follows the system; a pin
+    // on any other device stays on that device.
+
+    private func sourceIDs(for row: SourceRow) -> [EndpointID] {
+        if row.isSystemDefault, let uid = row.deviceUID { return [.primaryInput, .device(uid)] }
+        return [row.id]
+    }
+
+    private func destinationIDs(for column: DestinationColumn) -> [EndpointID] {
+        if column.isSystemDefault, let uid = column.deviceUID { return [.primaryOutput, .device(uid)] }
+        return [column.id]
+    }
+
+    /// Every stored route that the pin at this crossing stands for.
+    private func routes(from row: SourceRow, to column: DestinationColumn) -> [(EndpointID, EndpointID, Double)] {
+        var found: [(EndpointID, EndpointID, Double)] = []
+        for source in sourceIDs(for: row) {
+            let routes = state.routes(for: source, kind: row.kind)
+            for destination in destinationIDs(for: column) {
+                if let gain = routes[destination] { found.append((source, destination, gain)) }
+            }
+        }
+        return found
+    }
+
     func toggleRoute(from row: SourceRow, to column: DestinationColumn) {
-        mutate { $0.toggleRoute(from: row.id, kind: row.kind, to: column.id) }
+        let existing = routes(from: row, to: column)
+        mutate { state in
+            if existing.isEmpty {
+                state.toggleRoute(from: sourceIDs(for: row)[0], kind: row.kind, to: destinationIDs(for: column)[0])
+            } else {
+                for (source, destination, _) in existing {
+                    state.toggleRoute(from: source, kind: row.kind, to: destination)
+                }
+            }
+        }
         ensurePermission(for: row.kind)
     }
 
     func setRouteGain(_ gain: Double, from row: SourceRow, to column: DestinationColumn) {
-        mutate { $0.setRouteGain(gain, from: row.id, kind: row.kind, to: column.id) }
+        let existing = routes(from: row, to: column)
+        mutate { state in
+            for (source, destination, _) in existing {
+                state.setRouteGain(gain, from: source, kind: row.kind, to: destination)
+            }
+        }
     }
 
     func setVolume(_ volume: Double, for row: SourceRow) {
@@ -244,6 +291,32 @@ final class AppModel {
         mutate { $0.updateDestination(column.id) { $0.muted.toggle() } }
     }
 
+    // MARK: System volume
+
+    /// The device macOS plays on, the one the volume keys control.
+    var systemOutput: DeviceInfo? {
+        environment.outputs.first { $0.uid == environment.defaultOutputUID }
+    }
+
+    /// The real device behind a column, if it has its own volume control.
+    func volumeDevice(for column: DestinationColumn) -> DeviceInfo? {
+        environment.outputs.first { $0.uid == column.deviceUID && $0.volume != nil }
+    }
+
+    func setDeviceVolume(_ volume: Double, uid: String) {
+        // Shown at once; Core Audio confirms a moment later.
+        if let index = environment.outputs.firstIndex(where: { $0.uid == uid }) {
+            environment.outputs[index].volume = min(max(volume, 0), 1)
+        }
+        engine?.setOutputVolume(volume, uid: uid)
+    }
+
+    func toggleDeviceMute(uid: String) {
+        guard let index = environment.outputs.firstIndex(where: { $0.uid == uid }) else { return }
+        environment.outputs[index].isMuted.toggle()
+        engine?.setOutputMuted(environment.outputs[index].isMuted, uid: uid)
+    }
+
     func forget(_ column: DestinationColumn) {
         mutate { state in
             for id in Array(state.sources.keys) {
@@ -259,6 +332,36 @@ final class AppModel {
 
     func moveInputPriority(from offsets: IndexSet, to destination: Int) {
         mutate { $0.inputPriority.move(fromOffsets: offsets, toOffset: destination) }
+    }
+
+    /// Both "keep the system on the list" switches at once.
+    var keepsSystemOnList: Bool { state.enforceDefaultOutput && state.enforceDefaultInput }
+
+    func setKeepsSystemOnList(_ enabled: Bool) {
+        mutate {
+            $0.enforceDefaultOutput = enabled
+            $0.enforceDefaultInput = enabled
+        }
+    }
+
+    /// The first virtual microphone is on top of the list and the system
+    /// input is kept there, so apps set to "Default" record the mix.
+    var virtualMicIsSystemInput: Bool {
+        state.enforceDefaultInput && state.inputPriority.first == CrosspointDriver.microphoneUID(0)
+    }
+
+    func setVirtualMicIsSystemInput(_ enabled: Bool) {
+        let uid = CrosspointDriver.microphoneUID(0)
+        mutate { state in
+            state.inputPriority.removeAll { $0 == uid }
+            if enabled {
+                state.inputPriority.insert(uid, at: 0)
+                state.enforceDefaultInput = true
+                state.setEnabled(true, uid: uid, input: true)
+            } else {
+                state.inputPriority.append(uid)
+            }
+        }
     }
 
     func setEnforceDefaultOutput(_ enabled: Bool) { mutate { $0.enforceDefaultOutput = enabled } }
@@ -299,28 +402,29 @@ final class AppModel {
     func settings(for column: DestinationColumn) -> DestinationSettings { state.settings(forDestination: column.id) }
 
     func routeGain(from row: SourceRow, to column: DestinationColumn) -> Double? {
-        state.routes(for: row.id, kind: row.kind)[column.id]
+        routes(from: row, to: column).map(\.2).max()
     }
 
     var inputRows: [SourceRow] {
         var rows: [SourceRow] = []
-        let primary = plan.primaryInputUID.flatMap { uid in environment.inputs.first { $0.uid == uid } }
-        rows.append(SourceRow(id: .primaryInput, kind: .input, name: "Primary Mic",
-                              subtitle: primary?.name ?? "No microphone", symbol: "star.fill",
-                              isOnline: primary != nil, isPlaying: false))
-        for device in environment.inputs where !device.isCrosspointBus {
-            rows.append(SourceRow(id: .device(device.uid), kind: .input, name: device.name,
-                                  subtitle: nil, symbol: Self.symbol(for: device, input: true),
-                                  isOnline: true, isPlaying: false))
+        for device in environment.inputs where !device.isCrosspointBus && state.isEnabled(device.uid, input: true) {
+            // The microphone macOS uses is the row whose pins follow the system.
+            let isDefault = device.uid == plan.primaryInputUID
+            rows.append(SourceRow(id: isDefault ? .primaryInput : .device(device.uid), kind: .input,
+                                  name: device.name, subtitle: isDefault ? "System input" : nil,
+                                  symbol: Self.symbol(for: device, input: true),
+                                  isOnline: true, isPlaying: false,
+                                  isSystemDefault: isDefault, deviceUID: device.uid))
         }
         // Configured microphones that are unplugged right now.
         for (id, settings) in state.sources.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
-            guard id.deviceUID != nil, settings.routes?.isEmpty == false,
-                  !rows.contains(where: { $0.id == id })
+            guard let uid = id.deviceUID, settings.routes?.isEmpty == false,
+                  state.isEnabled(uid, input: true),
+                  !rows.contains(where: { $0.deviceUID == uid })
             else { continue }
             rows.append(SourceRow(id: id, kind: .input, name: settings.lastKnownName ?? "Unknown input",
                                   subtitle: "Not connected", symbol: "mic.slash",
-                                  isOnline: false, isPlaying: false))
+                                  isOnline: false, isPlaying: false, deviceUID: uid))
         }
         return rows
     }
@@ -369,15 +473,15 @@ final class AppModel {
 
     var columns: [DestinationColumn] {
         var columns: [DestinationColumn] = []
-        let primary = plan.primaryOutputUID.flatMap { uid in environment.outputs.first { $0.uid == uid } }
-        columns.append(DestinationColumn(id: .primaryOutput, name: "Primary",
-                                         subtitle: primary?.name ?? "No output", symbol: "star.fill",
-                                         isOnline: primary != nil, deviceUID: primary?.uid))
-        for device in environment.outputs where !device.isCrosspointBus {
-            columns.append(DestinationColumn(id: .device(device.uid), name: device.name, subtitle: nil,
+        for device in environment.outputs where !device.isCrosspointBus && state.isEnabled(device.uid, input: false) {
+            let isDefault = device.uid == plan.primaryOutputUID
+            columns.append(DestinationColumn(id: .device(device.uid), name: device.name,
+                                             subtitle: isDefault ? "System output" : nil,
                                              symbol: Self.symbol(for: device, input: false),
-                                             isOnline: true, deviceUID: device.uid))
+                                             isOnline: true, deviceUID: device.uid, isSystemDefault: isDefault))
         }
+        // The system output first: that is where most pins are.
+        columns.sort { $0.isSystemDefault && !$1.isSystemDefault }
         for bus in environment.buses {
             columns.append(DestinationColumn(id: .device(bus.feedUID), name: bus.name, subtitle: "Virtual mic",
                                              symbol: "mic.badge.plus", isOnline: true, deviceUID: bus.feedUID))
@@ -385,8 +489,11 @@ final class AppModel {
         // Destinations that hold routes but are not connected.
         var offline: Set<EndpointID> = []
         for settings in state.sources.values {
-            for destination in (settings.routes ?? [:]).keys
-            where destination.deviceUID != nil && !columns.contains(where: { $0.id == destination }) {
+            for destination in (settings.routes ?? [:]).keys {
+                // Turned-off devices are hidden, not shown as unplugged.
+                guard let uid = destination.deviceUID, state.isEnabled(uid, input: false),
+                      !columns.contains(where: { $0.id == destination })
+                else { continue }
                 offline.insert(destination)
             }
         }
@@ -409,6 +516,14 @@ final class AppModel {
         }
     }
 
+    func isEnabled(_ device: DeviceInfo, input: Bool) -> Bool {
+        state.isEnabled(device.uid, input: input)
+    }
+
+    func setEnabled(_ enabled: Bool, device uid: String, input: Bool) {
+        mutate { $0.setEnabled(enabled, uid: uid, input: input) }
+    }
+
     func isAvailable(_ device: DeviceInfo, input: Bool) -> Bool {
         (input ? environment.inputs : environment.outputs).contains { $0.uid == device.uid }
     }
@@ -425,6 +540,8 @@ final class AppModel {
 
     var hasVirtualMicrophones: Bool { !environment.buses.isEmpty }
 
+    /// The icon says what the thing is (a laptop, a phone, earbuds) before
+    /// it says which way the sound goes; the section already tells that.
     static func symbol(for device: DeviceInfo, input: Bool) -> String {
         let name = device.name.lowercased()
         if name.contains("airpods max") { return "airpods.max" }
@@ -432,9 +549,16 @@ final class AppModel {
         if name.contains("airpods") { return "airpods" }
         if name.contains("beats") { return "beats.headphones" }
         if name.contains("homepod") { return "homepod.fill" }
+        if name.contains("iphone") { return "iphone" }
+        if name.contains("ipad") { return "ipad" }
+        if name.contains("macbook") { return "laptopcomputer" }
+        if name.contains("imac") || name.contains("studio display") { return "desktopcomputer" }
+        if name.contains("mac mini") || name.contains("mac studio") { return "macmini.fill" }
+        if device.isCrosspointBus { return "mic.badge.plus" }
         switch device.kind {
-        case .builtIn: return input ? "mic.fill" : (name.contains("headphone") ? "headphones" : "laptopcomputer")
-        case .bluetooth: return input ? "mic.fill" : "headphones"
+        case .builtIn:
+            return name.contains("headphone") ? "headphones" : (input ? "mic.fill" : "speaker.wave.2.fill")
+        case .bluetooth: return "headphones"
         case .usb: return input ? "mic.fill" : "hifispeaker.fill"
         case .display: return "display"
         case .airPlay: return "airplayaudio"

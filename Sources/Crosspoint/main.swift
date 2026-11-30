@@ -6,12 +6,16 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: AppModel!
     private var statusItem: StatusItemController!
+    private var setup: SetupWindowController!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model = AppModel()
-        statusItem = StatusItemController(model: model)
+        setup = SetupWindowController(model: model) { [weak self] in self?.statusItem.show() }
+        statusItem = StatusItemController(model: model) { [weak self] in self?.setup.show() }
         SystemIntegration.enableLaunchAtLoginOnFirstRun()
-        if CommandLine.arguments.contains("--show") {
+        if !SystemIntegration.didCompleteSetup || CommandLine.arguments.contains("--setup") {
+            setup.show()
+        } else if CommandLine.arguments.contains("--show") {
             statusItem.show()
         }
     }
@@ -31,8 +35,11 @@ let arguments = CommandLine.arguments
 if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count {
     // Renders the panel with sample content to a PNG and exits.
     MainActor.assumeIsolated {
+        let step = arguments.firstIndex(of: "--setup-step")
+            .flatMap { $0 + 1 < arguments.count ? Int(arguments[$0 + 1]) : nil }
+            .flatMap(SetupStep.init(rawValue:))
         Snapshot.render(to: URL(fileURLWithPath: arguments[index + 1]),
-                        settings: arguments.contains("--settings"),
+                        settings: arguments.contains("--settings"), setupStep: step,
                         dark: !arguments.contains("--light"))
     }
     exit(0)

@@ -30,6 +30,18 @@ public struct SourceSettings: Codable, Equatable, Sendable {
 
     public init() {}
 
+    // Decoding takes whatever is there and defaults the rest, so a document
+    // written by an older version keeps loading when a field is added.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        volume = try values.decodeIfPresent(Double.self, forKey: .volume) ?? 1
+        muted = try values.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        channelMode = try values.decodeIfPresent(ChannelMode.self, forKey: .channelMode) ?? .stereo
+        routes = try values.decodeIfPresent([EndpointID: Double].self, forKey: .routes)
+        lastKnownName = try values.decodeIfPresent(String.self, forKey: .lastKnownName)
+        hidden = try values.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+    }
+
     var isDefault: Bool {
         volume == 1 && !muted && channelMode == .stereo && routes == nil && !hidden
     }
@@ -42,6 +54,14 @@ public struct DestinationSettings: Codable, Equatable, Sendable {
     public var hidden = false
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        volume = try values.decodeIfPresent(Double.self, forKey: .volume) ?? 1
+        muted = try values.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        lastKnownName = try values.decodeIfPresent(String.self, forKey: .lastKnownName)
+        hidden = try values.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+    }
 }
 
 /// Everything the user configured. This is the whole persisted document.
@@ -57,8 +77,38 @@ public struct RoutingState: Codable, Equatable, Sendable {
     public var enforceDefaultOutput = false
     /// Keep the macOS default input on the best device of the priority list.
     public var enforceDefaultInput = false
+    /// Device UIDs the user turned off. A turned-off device is never played
+    /// to or recorded from, never becomes "Primary", and the system default
+    /// is moved away from it. Outputs and inputs are separate, because one
+    /// device can be a good speaker and an unwanted microphone.
+    public var disabledOutputs: Set<String> = []
+    public var disabledInputs: Set<String> = []
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sources = try values.decodeIfPresent([EndpointID: SourceSettings].self, forKey: .sources) ?? [:]
+        destinations = try values.decodeIfPresent([EndpointID: DestinationSettings].self, forKey: .destinations) ?? [:]
+        outputPriority = try values.decodeIfPresent([String].self, forKey: .outputPriority) ?? []
+        inputPriority = try values.decodeIfPresent([String].self, forKey: .inputPriority) ?? []
+        enforceDefaultOutput = try values.decodeIfPresent(Bool.self, forKey: .enforceDefaultOutput) ?? false
+        enforceDefaultInput = try values.decodeIfPresent(Bool.self, forKey: .enforceDefaultInput) ?? false
+        disabledOutputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledOutputs) ?? []
+        disabledInputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledInputs) ?? []
+    }
+
+    public func isEnabled(_ uid: String, input: Bool) -> Bool {
+        !(input ? disabledInputs : disabledOutputs).contains(uid)
+    }
+
+    public mutating func setEnabled(_ enabled: Bool, uid: String, input: Bool) {
+        if input {
+            if enabled { disabledInputs.remove(uid) } else { disabledInputs.insert(uid) }
+        } else {
+            if enabled { disabledOutputs.remove(uid) } else { disabledOutputs.insert(uid) }
+        }
+    }
 
     // MARK: Reading
 

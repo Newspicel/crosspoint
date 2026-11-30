@@ -13,12 +13,21 @@ connects them. Open source, Swift, native.
   inputs in every app (Discord, OBS, Zoom). Whatever you route into them is
   what the other side hears.
 - **Survives device changes**: routes are stored by device identity. A device
-  that disappears goes dormant and comes back by itself. "Primary Output" and
-  "Primary Mic" are logical endpoints that follow a priority list, so dead
-  AirPods fall through to the next device.
+  that disappears goes dormant and comes back by itself. A pin on the system
+  output (or the system input) follows macOS when it moves to another
+  device, so dead AirPods fall through to the next one.
+- **System volume**: the Mac's own volume is in the panel, shared with the
+  volume keys and headphone controls. Media keys are never intercepted.
+- **Setup guide**: a window that walks through permissions, devices, the
+  virtual mic and the browser extension, with the matrix acting out each
+  step.
 - **Keeps the system default where you want it**: optional enforcement of the
   priority list as the macOS default input/output, so connecting AirPods no
   longer hijacks the mic.
+- **Switch devices off**: an output or microphone that is switched off is
+  hidden, never used, never the system device, and the system default is moved away
+  from it. Outputs and inputs are separate (keep the AirPods as speakers,
+  drop them as a microphone).
 - **Browser tabs**: a Chromium extension lists audible tabs under the browser
   row with their own volume and mute.
 - **One stereo row per source.** Channel handling (stereo, mono, left only,
@@ -50,8 +59,7 @@ mic ──device IOProc┼─► per-route ring ─────┼── output 
   permissions beyond "System Audio Recording"). A managed app's tap is
   `mutedWhenTapped`, so its original output is silent and we replay it where
   the matrix says.
-- An app in its default state (100 %, only on Primary, Primary is the system
-  default) is not touched at all: zero added latency. Its tap is only used
+- An app in its default state (100 %, playing only on the system output) is not touched at all: zero added latency. Its tap is only used
   for the level meter while the panel is open.
 - Every route owns a single-writer single-reader ring. The reader resamples
   with cubic interpolation and nudges the ratio to hold a target fill, which
@@ -84,15 +92,16 @@ direction when you connect something.
 - Only system label colours plus the user's accent colour. App icons are
   the only colourful things; orange and red appear only at the top of a
   meter.
-- Rows: Primary Mic and microphones, then apps. Each row has icon, name, a
+- Rows: microphones, then apps. Each row has icon, name, a
   fader with a segmented meter under it, and mute. Browser tabs sit under
   their browser.
-- Columns: Primary, physical outputs, virtual mics, with condensed vertical
-  labels. A click on a column opens its volume. Devices that hold routes
+- Columns: physical outputs, then virtual mics, with angled names. The
+  device macOS uses is marked as the system output. A click on a column
+  opens its volume. Devices that hold routes
   but are unplugged stay visible, dimmed, with dashed wires.
 - A pin's fill shows the level of that one connection (right-click to set).
-- The top-left corner holds pin and settings, and says where "Primary"
-  currently plays and records.
+- The top-left corner holds pin and settings, the system volume, and says
+  where the system currently plays and records.
 - Settings: launch at login, keeping the system default on the priority
   list, device priority (drag to reorder), driver, browsers, permissions.
 

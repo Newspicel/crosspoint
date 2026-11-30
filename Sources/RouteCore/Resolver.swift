@@ -40,21 +40,40 @@ public enum Resolver {
         return available.first
     }
 
+    /// Where "Primary" plays. Unless the user asked to keep the system on
+    /// the priority list, this is simply the macOS default output, so the
+    /// volume keys and headphone controls always act on the device that is
+    /// actually playing. The list decides when it is enforced, or when the
+    /// default is not usable.
     public static func primaryOutput(state: RoutingState, environment: Environment) -> String? {
-        pick(priority: state.outputPriority,
-             available: environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid),
-             fallback: environment.defaultOutputUID)
+        let available = environment.outputs
+            .filter { !$0.isCrosspointBus && state.isEnabled($0.uid, input: false) }.map(\.uid)
+        if !state.enforceDefaultOutput, let system = environment.defaultOutputUID, available.contains(system) {
+            return system
+        }
+        return pick(priority: state.outputPriority, available: available, fallback: environment.defaultOutputUID)
     }
 
     /// The best real microphone. Crosspoint's own virtual mics never count,
     /// otherwise "Primary Mic" could end up recording our own mix.
     public static func primaryInput(state: RoutingState, environment: Environment) -> String? {
-        pick(priority: state.inputPriority,
-             available: environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid),
-             fallback: environment.defaultInputUID)
+        let available = environment.inputs
+            .filter { !$0.isCrosspointBus && state.isEnabled($0.uid, input: true) }.map(\.uid)
+        if !state.enforceDefaultInput, let system = environment.defaultInputUID, available.contains(system) {
+            return system
+        }
+        return pick(priority: state.inputPriority, available: available, fallback: environment.defaultInputUID)
     }
 
     public static func resolve(state: RoutingState, environment: Environment) -> RoutingPlan {
+        // Turned-off devices do not exist as far as routing is concerned.
+        var environment = environment
+        environment.outputs.removeAll { !state.isEnabled($0.uid, input: false) }
+        environment.inputs.removeAll { !state.isEnabled($0.uid, input: true) }
+        environment.buses.removeAll { !state.isEnabled($0.feedUID, input: false) }
+        let systemOutput = environment.defaultOutputUID
+        let systemInput = environment.defaultInputUID
+
         var plan = RoutingPlan()
         plan.primaryOutputUID = primaryOutput(state: state, environment: environment)
         plan.primaryInputUID = primaryInput(state: state, environment: environment)
@@ -107,16 +126,21 @@ public enum Resolver {
                 channelMode: settings.channelMode, routes: routes))
         }
 
-        if state.enforceDefaultOutput, let uid = plan.primaryOutputUID, uid != environment.defaultOutputUID {
+        // The system default is moved when the user asked to keep it on the
+        // list, and always when macOS put it on a turned-off device.
+        let outputIsOff = systemOutput.map { !state.isEnabled($0, input: false) } ?? false
+        if state.enforceDefaultOutput || outputIsOff,
+           let uid = plan.primaryOutputUID, uid != systemOutput {
             plan.desiredDefaultOutputUID = uid
         }
-        if state.enforceDefaultInput {
+        let inputIsOff = systemInput.map { !state.isEnabled($0, input: true) } ?? false
+        if state.enforceDefaultInput || inputIsOff {
             // Unlike "Primary Mic", the system default may be a virtual mic:
             // that is how apps left on "Default" pick up the mix.
             let uid = pick(priority: state.inputPriority,
                            available: environment.inputs.map(\.uid),
-                           fallback: environment.defaultInputUID)
-            if let uid, uid != environment.defaultInputUID {
+                           fallback: inputIsOff ? nil : systemInput)
+            if let uid, uid != systemInput {
                 plan.desiredDefaultInputUID = uid
             }
         }

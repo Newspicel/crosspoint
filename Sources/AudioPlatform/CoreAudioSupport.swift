@@ -102,9 +102,10 @@ final class PropertyListener {
 
     init?(object: AudioObjectID, selector: AudioObjectPropertySelector,
           scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+          element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
           queue: DispatchQueue, handler: @escaping () -> Void) {
         self.object = object
-        self.address = AudioPlatform.address(selector, scope)
+        self.address = AudioPlatform.address(selector, scope, element)
         self.queue = queue
         self.block = { _, _ in handler() }
         guard AudioObjectAddPropertyListenerBlock(object, &address, queue, block) == noErr else { return nil }

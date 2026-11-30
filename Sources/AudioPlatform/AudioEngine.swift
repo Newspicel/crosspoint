@@ -37,6 +37,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var systemListeners: [PropertyListener] = []
     private var processListeners: [AudioObjectID: PropertyListener] = [:]
     private var rateListeners: [AudioObjectID: PropertyListener] = [:]
+    private var volumeListeners: [AudioObjectID: [PropertyListener]] = [:]
     private var refreshScheduled = false
     private var started = false
     private var defaultOutputUID: String?
@@ -96,6 +97,21 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
+    /// Sets the device's own volume, the one the volume keys move.
+    public func setOutputVolume(_ volume: Double, uid: String) {
+        queue.async {
+            guard let id = AudioObjectID.device(forUID: uid) else { return }
+            DeviceVolume.setVolume(Float32(volume), of: id)
+        }
+    }
+
+    public func setOutputMuted(_ muted: Bool, uid: String) {
+        queue.async {
+            guard let id = AudioObjectID.device(forUID: uid) else { return }
+            DeviceVolume.setMuted(muted, of: id)
+        }
+    }
+
     /// Re-reads devices and apps. Call after a permission was granted.
     public func refresh() {
         queue.async { [self] in refreshEnvironment() }
@@ -109,6 +125,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             captures.removeAll()
             sinks.removeAll()
             rateListeners.removeAll()
+            volumeListeners.removeAll()
             processListeners.removeAll()
             systemListeners.removeAll()
         }
@@ -127,7 +144,9 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         lines.append("Default output: \(devices.defaultOutputUID ?? "-"), default input: \(devices.defaultInputUID ?? "-")")
         lines.append("Outputs:")
         for device in devices.outputs {
-            lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.outputChannels) ch, \(Int(device.sampleRate)) Hz")
+            let volume = device.volume.map { "volume \(Int(($0 * 100).rounded())) %\(device.isMuted ? ", muted" : "")" }
+                ?? "no volume control"
+            lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.outputChannels) ch, \(Int(device.sampleRate)) Hz, \(volume)")
         }
         lines.append("Inputs:")
         for device in devices.inputs {
@@ -158,6 +177,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         defaultOutputUID = devices.defaultOutputUID
         currentApps = processes.snapshot()
         watchProcesses()
+        watchVolumes(of: devices.outputIDs)
 
         var environment = Environment()
         environment.outputs = devices.outputs
@@ -176,6 +196,19 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
         // Devices may have come or gone under the current plan.
         reconcile()
+    }
+
+    /// Follows volume and mute of every output, so a press on the volume
+    /// keys or on the headphones shows up in the panel.
+    private func watchVolumes(of devices: [AudioObjectID]) {
+        let current = Set(devices)
+        volumeListeners = volumeListeners.filter { current.contains($0.key) }
+        for device in devices where volumeListeners[device] == nil {
+            volumeListeners[device] = DeviceVolume.watched.compactMap { selector, element in
+                PropertyListener(object: device, selector: selector, scope: kAudioObjectPropertyScopeOutput,
+                                 element: element, queue: queue) { [weak self] in self?.scheduleRefresh() }
+            }
+        }
     }
 
     /// Follows every audio process so a row lights up the moment it plays.

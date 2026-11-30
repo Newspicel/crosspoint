@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Writes the native messaging host manifest that lets the Crosspoint
@@ -15,6 +16,8 @@ public enum NativeHostInstaller {
         public var id: String { name }
         /// For example "Google Chrome".
         public let name: String
+        /// For example "com.google.Chrome".
+        public let bundleID: String
         /// `…/NativeMessagingHosts` inside the browser's profile root.
         public let manifestDirectory: URL
         /// Our manifest exists there and points at an existing executable.
@@ -46,49 +49,60 @@ public enum NativeHostInstaller {
         }
     }
 
-    /// Only browsers whose profile directory exists.
+    /// Only browsers that are installed and have a profile directory. A
+    /// profile folder alone is not enough: it stays behind after a browser
+    /// was removed.
     public static func detectedBrowsers() -> [Browser] {
-        detectedBrowsers(applicationSupport: applicationSupportDirectory)
+        detectedBrowsers(applicationSupport: applicationSupportDirectory, isInstalled: applicationIsInstalled)
     }
 
     /// Writes `app.crosspoint.bridge.json` into every detected browser and
     /// returns them with their new state.
     @discardableResult
     public static func install(hostExecutable: URL) throws -> [Browser] {
-        try install(hostExecutable: hostExecutable, applicationSupport: applicationSupportDirectory)
+        try install(hostExecutable: hostExecutable, applicationSupport: applicationSupportDirectory,
+                    isInstalled: applicationIsInstalled)
     }
 
     /// Removes our manifest from every detected browser.
     public static func uninstall() throws {
-        try uninstall(applicationSupport: applicationSupportDirectory)
+        try uninstall(applicationSupport: applicationSupportDirectory, isInstalled: applicationIsInstalled)
     }
 
     // MARK: Internals (the root directory is a parameter so tests stay out of real profiles)
 
     static let manifestFileName = hostName + ".json"
 
-    /// Profile roots relative to `~/Library/Application Support`.
-    /// `NativeMessagingHosts` lives directly inside each.
-    static let knownBrowsers: [(name: String, profileRoot: String)] = [
-        ("Google Chrome", "Google/Chrome"),
-        ("Google Chrome Beta", "Google/Chrome Beta"),
-        ("Google Chrome Canary", "Google/Chrome Canary"),
-        ("Chromium", "Chromium"),
-        ("Helium", "net.imput.helium"),
-        ("Brave", "BraveSoftware/Brave-Browser"),
-        ("Microsoft Edge", "Microsoft Edge"),
-        ("Vivaldi", "Vivaldi"),
-        ("Arc", "Arc/User Data"),
-        ("Opera", "com.operasoftware.Opera"),
+    /// Profile roots relative to `~/Library/Application Support`, and the
+    /// bundle identifier of the app. `NativeMessagingHosts` lives directly
+    /// inside each profile root.
+    static let knownBrowsers: [(name: String, profileRoot: String, bundleID: String)] = [
+        ("Google Chrome", "Google/Chrome", "com.google.Chrome"),
+        ("Google Chrome Beta", "Google/Chrome Beta", "com.google.Chrome.beta"),
+        ("Google Chrome Canary", "Google/Chrome Canary", "com.google.Chrome.canary"),
+        ("Chromium", "Chromium", "org.chromium.Chromium"),
+        ("Helium", "net.imput.helium", "net.imput.helium"),
+        ("Brave", "BraveSoftware/Brave-Browser", "com.brave.Browser"),
+        ("Microsoft Edge", "Microsoft Edge", "com.microsoft.edgemac"),
+        ("Vivaldi", "Vivaldi", "com.vivaldi.Vivaldi"),
+        ("Arc", "Arc/User Data", "company.thebrowser.Browser"),
+        ("Opera", "com.operasoftware.Opera", "com.operasoftware.Opera"),
     ]
+
+    /// Whether macOS knows an app with this bundle identifier.
+    static func applicationIsInstalled(_ bundleID: String) -> Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil
+    }
 
     static var applicationSupportDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
     }
 
-    static func detectedBrowsers(applicationSupport: URL) -> [Browser] {
+    static func detectedBrowsers(applicationSupport: URL,
+                                 isInstalled: (String) -> Bool = { _ in true }) -> [Browser] {
         knownBrowsers.compactMap { entry in
+            guard isInstalled(entry.bundleID) else { return nil }
             let root = applicationSupport.appendingPathComponent(entry.profileRoot, isDirectory: true)
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
@@ -97,6 +111,7 @@ public enum NativeHostInstaller {
             let directory = root.appendingPathComponent("NativeMessagingHosts", isDirectory: true)
             return Browser(
                 name: entry.name,
+                bundleID: entry.bundleID,
                 manifestDirectory: directory,
                 isInstalled: manifestIsValid(at: directory.appendingPathComponent(manifestFileName))
             )
@@ -104,7 +119,8 @@ public enum NativeHostInstaller {
     }
 
     @discardableResult
-    static func install(hostExecutable: URL, applicationSupport: URL) throws -> [Browser] {
+    static func install(hostExecutable: URL, applicationSupport: URL,
+                        isInstalled: (String) -> Bool = { _ in true }) throws -> [Browser] {
         let path = hostExecutable.standardizedFileURL.path
         var isDirectory: ObjCBool = false
         guard path.hasPrefix("/"),
@@ -115,7 +131,7 @@ public enum NativeHostInstaller {
 
         let data = try manifestData(hostExecutablePath: path)
         var failures: [InstallError.Failure] = []
-        for browser in detectedBrowsers(applicationSupport: applicationSupport) {
+        for browser in detectedBrowsers(applicationSupport: applicationSupport, isInstalled: isInstalled) {
             do {
                 try FileManager.default.createDirectory(
                     at: browser.manifestDirectory,
@@ -130,12 +146,12 @@ public enum NativeHostInstaller {
             }
         }
         guard failures.isEmpty else { throw InstallError.failed(failures) }
-        return detectedBrowsers(applicationSupport: applicationSupport)
+        return detectedBrowsers(applicationSupport: applicationSupport, isInstalled: isInstalled)
     }
 
-    static func uninstall(applicationSupport: URL) throws {
+    static func uninstall(applicationSupport: URL, isInstalled: (String) -> Bool = { _ in true }) throws {
         var failures: [InstallError.Failure] = []
-        for browser in detectedBrowsers(applicationSupport: applicationSupport) {
+        for browser in detectedBrowsers(applicationSupport: applicationSupport, isInstalled: isInstalled) {
             let manifest = browser.manifestDirectory.appendingPathComponent(manifestFileName)
             guard FileManager.default.fileExists(atPath: manifest.path) else { continue }
             do {
