@@ -146,6 +146,7 @@ final class StatusItemController: NSObject {
     private let panel = MatrixPanel()
     private var hosting: NSHostingView<PanelRootView>!
     private var outsideClickMonitor: Any?
+    private var statusClicks: Any?
     private var showAttempts = 0
     private var contentSize: CGSize = .zero
     private var layoutScheduled = false
@@ -181,9 +182,26 @@ final class StatusItemController: NSObject {
         if let button = statusItem.button {
             button.image = Self.menuBarImage()
             button.setAccessibilityLabel("Crosspoint")
+            // Only reached without the mouse (VoiceOver); clicks are taken
+            // by `statusClicks` below before the button sees them.
             button.target = self
             button.action = #selector(statusItemClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        // The system's own menu bar items open when the mouse goes down and
+        // stay highlighted while they are open. A button left to track the
+        // click itself reacts when the mouse comes up and drops its
+        // highlight right after, so the click is taken here instead.
+        statusClicks = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let window = event.window, window === self.statusItem.button?.window else { return event }
+            // ⌘-drag moves or removes the item; that stays with macOS.
+            if event.modifierFlags.contains(.command) { return event }
+            if event.type == .rightMouseDown || event.modifierFlags.contains(.control) {
+                // Opened after this handler has returned: a menu runs its own event loop.
+                DispatchQueue.main.async { [weak self] in self?.showMenu() }
+            } else {
+                self.togglePanel()
+            }
+            return nil
         }
 
         hosting = NSHostingView(rootView: PanelRootView(
@@ -208,13 +226,10 @@ final class StatusItemController: NSObject {
         hosting.layer?.cornerCurve = .continuous
         hosting.layer?.masksToBounds = true
 
-        // Liquid glass behind the content. A little of the window colour is
-        // mixed in so text stays readable over a busy desktop in both modes.
+        // The system's own glass, as the panels of its menu bar items have
+        // it: nothing mixed in. It adapts to what is behind it by itself.
         let container = PanelContainerView()
-        container.glass.tintColor = NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return dark ? NSColor(white: 0.08, alpha: 0.5) : NSColor(white: 1, alpha: 0.55)
-        }
+        container.glass.style = .regular
         container.glass.contentView = hosting
         container.onOutsideClick = { [weak self] in
             guard let self, !self.model.isPinned else { return }
@@ -256,10 +271,28 @@ final class StatusItemController: NSObject {
     private var fades = 0
 
     @objc private func statusItemClicked() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showMenu()
-        } else {
-            isVisible ? hide() : show()
+        togglePanel()
+        // The button takes its highlight away when its action returns.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusItem.button?.highlight(self.isVisible)
+        }
+    }
+
+    /// For the measurement: whether the icon shows as selected.
+    var statusItemIsHighlighted: Bool { statusItem.button?.isHighlighted ?? false }
+
+    /// For the measurement: a click on the menu bar icon, sent the way a
+    /// real one arrives.
+    func clickStatusItem() {
+        guard let window = statusItem.button?.window else { return }
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: window.frame.width / 2, y: window.frame.height / 2),
+                                              modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                              clickCount: 1, pressure: 1) {
+                NSApp.sendEvent(event)
+            }
         }
     }
 

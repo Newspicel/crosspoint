@@ -168,8 +168,24 @@ enum Snapshot {
         CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
         let holds = controller.survivesAWrongContentSize()
         controller.hide()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+
+        // The menu bar icon: one click opens the panel and leaves the icon
+        // selected, the next closes it again.
+        var icon: [String] = []
+        controller.clickStatusItem()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        icon.append(controller.isVisible && controller.statusItemIsHighlighted
+            ? "a click opens the panel and the icon stays selected"
+            : "AFTER A CLICK: panel \(controller.isVisible ? "open" : "CLOSED"), icon \(controller.statusItemIsHighlighted ? "selected" : "NOT SELECTED")")
+        controller.clickStatusItem()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        icon.append(!controller.isVisible && !controller.statusItemIsHighlighted
+            ? "a second click closes it"
+            : "AFTER A SECOND CLICK: panel \(controller.isVisible ? "STILL OPEN" : "closed"), icon \(controller.statusItemIsHighlighted ? "STILL SELECTED" : "plain")")
         return (["\(switches) switches, \(resizes) panel resizes, \(wrongFrames) screen updates with the wrong panel size",
                  "content given a wrong size: the glass \(holds ? "keeps the window's size" : "FOLLOWS IT")",
+                 "menu bar icon: " + icon.joined(separator: "; "),
                  "time to draw settings: " + (drawTimes[.settings] ?? []).joined(separator: ", "),
                  "time to draw the matrix: " + (drawTimes[.matrix] ?? []).joined(separator: ", ")]
             + log.prefix(12)).joined(separator: "\n")

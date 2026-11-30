@@ -106,8 +106,11 @@ go, a pin where one is, and a thin wire from the source along its row,
 through the pin and up into the destination. A wire draws itself in that
 direction when you connect something.
 
-- Liquid glass panel under the menu bar icon. Closes on a click outside,
-  can be pinned. Follows light and dark mode.
+- Liquid glass panel under the menu bar icon: the system's own glass with
+  nothing mixed in, like the panels of macOS's own menu bar items. The icon
+  behaves like theirs too: the panel opens when the mouse goes down, the
+  icon stays selected while it is open, and a second click closes it.
+  Closes on a click outside, can be pinned. Follows light and dark mode.
 - Only system label colours plus the user's accent colour. App icons are
   the only colourful things; orange and red appear only at the top of a
   meter.
