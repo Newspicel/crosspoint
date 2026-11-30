@@ -598,9 +598,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object' || sender.id !== chrome.runtime.id) return false;
   switch (message.type) {
     case GET_GAIN_MESSAGE: {
-      // A frame just loaded and wants the gain of its tab.
+      // A frame just loaded and wants the gain of its tab. It is also told
+      // whether it speaks for a synced site: relay.js has no table of its
+      // own, and passes a player's reports on only after this.
       const tabId = sender.tab && sender.tab.id;
-      ready.then(() => sendResponse({ gain: Number.isInteger(tabId) ? effectiveGain(tabId) : 1 }));
+      const synced = Number.isInteger(tabId) && sender.frameId === 0 && syncedSite(sender.url || (sender.tab && sender.tab.url)) !== null;
+      ready.then(() => sendResponse({ gain: Number.isInteger(tabId) ? effectiveGain(tabId) : 1, synced }));
       return true;
     }
     case PAGE_VOLUME_MESSAGE: {
@@ -656,7 +659,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     const target = { tabId: tab.id, allFrames: true };
     try {
       await chrome.scripting.executeScript({ target, files: ['sites.js', 'page.js'], world: 'MAIN', injectImmediately: true });
-      await chrome.scripting.executeScript({ target, files: ['sites.js', 'relay.js'], injectImmediately: true });
+      await chrome.scripting.executeScript({ target, files: ['relay.js'], injectImmediately: true });
     } catch (error) {
       // Pages the browser does not let extensions into.
     }

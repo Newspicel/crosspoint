@@ -189,7 +189,9 @@ async function page() {
 // ---- the script between the page and the extension --------------------------
 async function relay() {
   const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
-  const load = (hostname, { top = true, orphaned = false } = {}) => {
+  // `synced` is what the extension answers: whether this frame is the top
+  // frame of a synced site.
+  const load = (hostname, { top = true, orphaned = false, synced = true } = {}) => {
     const document = new EventTarget(), window = new EventTarget();
     window.top = top ? window : {};
     const sent = [];
@@ -199,30 +201,34 @@ async function relay() {
         attempts++;
         if (orphaned) throw new Error('Extension context invalidated.');
         sent.push(m);
-        return Promise.resolve(m.type === 'crosspoint:getGain' ? { gain: 1 } : undefined);
+        return Promise.resolve(m.type === 'crosspoint:getGain' ? { gain: 1, synced } : undefined);
       },
       onMessage: { addListener() {} } } };
     const ctx = { document, window, location: { hostname }, chrome, CustomEvent, JSON, Math, Number, Promise };
     vm.createContext(ctx);
-    for (const file of ['sites.js', 'relay.js']) vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx);
+    vm.runInContext(fs.readFileSync(path.join(dir, 'relay.js'), 'utf8'), ctx);
     const report = (volume) => document.dispatchEvent(
       new CustomEvent(EVENT + '-page-volume', { detail: JSON.stringify({ volume, muted: false, playing: true }) }));
     return { report, reports: () => sent.filter(m => m.type === 'crosspoint:pageVolume'), attempts: () => attempts };
   };
 
   let frame = load('www.youtube.com');
+  await tick();
   frame.report(0.3);
   check("YouTube's own page gets its player volume passed on", frame.reports().length === 1 && frame.reports()[0].volume === 0.3);
 
-  frame = load('example.com');
+  frame = load('example.com', { synced: false });
+  await tick();
   frame.report(0.3);
   check('any other site cannot wake the extension with made-up reports', frame.reports().length === 0);
 
   frame = load('www.youtube.com', { top: false });
+  await tick();
   frame.report(0.3);
   check('nor can a frame embedded in another page', frame.reports().length === 0);
 
   frame = load('www.youtube.com', { orphaned: true });
+  await tick();
   const afterStart = frame.attempts();
   frame.report(0.3);
   frame.report(0.5);

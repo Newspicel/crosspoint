@@ -11,9 +11,10 @@
 // entry in SITES below; removing its entry takes it out again, and the tab
 // volume falls back to the separate stage.
 //
-// It is loaded in front of all three scripts: page.js (which reads and sets
-// the players), relay.js and background.js (which only need to know whether
-// an address belongs to a synced site).
+// It is loaded in front of page.js, which reads and sets the players, and by
+// background.js, which needs to know whether an address belongs to a synced
+// site. relay.js gets that from the background: the browser runs a file once
+// per frame, so the manifest cannot list this one for relay.js's world too.
 (() => {
   'use strict';
 

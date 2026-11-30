@@ -208,32 +208,61 @@ async function otherPages() {
   check('the table is not left behind where the page could find it', page.tableLeftBehind() === false);
 }
 
+// ---- what the browser is given to load ---------------------------------------
+function manifest() {
+  const entries = JSON.parse(source('manifest.json')).content_scripts;
+  const files = entries.flatMap(entry => entry.js);
+  // Chromium runs a file once per frame, even when two entries list it for
+  // two different worlds: the second world never gets it.
+  check('no file is listed for more than one world', new Set(files).size === files.length);
+  const page = entries.find(entry => entry.world === 'MAIN').js;
+  check("the table is loaded in front of page.js, in the page's world",
+    page.indexOf('sites.js') !== -1 && page.indexOf('sites.js') < page.indexOf('page.js'));
+}
+
 // ---- the script between the page and the extension --------------------------
+//
+// It runs in another world than page.js and does not get the table. Whether
+// its frame speaks for a synced site is what the extension tells it, in the
+// answer to its first question.
 async function relay() {
-  const load = (hostname) => {
+  const load = (hostname, { synced = true, top = true } = {}) => {
     const document = new EventTarget(), window = new EventTarget();
-    window.top = window;
+    window.top = top ? window : {};
     const sent = [];
+    let announced = 0;
+    document.addEventListener(EVENT + '-ready-relay', () => { announced++; });
     const chrome = { runtime: { id: 'ext',
-      sendMessage: (m) => { sent.push(m); return Promise.resolve(m.type === 'crosspoint:getGain' ? { gain: 1 } : undefined); },
+      sendMessage: (m) => { sent.push(m); return Promise.resolve(m.type === 'crosspoint:getGain' ? { gain: 1, synced } : undefined); },
       onMessage: { addListener() {} } } };
     const ctx = { document, window, location: { hostname }, chrome, CustomEvent, JSON, Math, Number, Promise };
     vm.createContext(ctx);
-    for (const file of ['sites.js', 'relay.js']) vm.runInContext(source(file), ctx);
+    vm.runInContext(source('relay.js'), ctx);
     const report = (detail) => document.dispatchEvent(new CustomEvent(EVENT + '-page-volume', { detail: JSON.stringify(detail) }));
-    return { report, reports: () => sent.filter(m => m.type === 'crosspoint:pageVolume') };
+    return { report, reports: () => sent.filter(m => m.type === 'crosspoint:pageVolume'), announced: () => announced };
   };
 
   let frame = load('www.twitch.tv');
+  frame.report({ volume: 0.2, muted: false, playing: true });
+  check('until the extension has answered, nothing is passed on', frame.reports().length === 0);
+  await tick();
+  check('a frame the extension calls synced tells the page it is listening, so the page says where it stands', frame.announced() === 1);
   frame.report({ volume: 0.3, muted: false, playing: true });
-  check('every site in the table gets its reports passed on', frame.reports().length === 1 && frame.reports()[0].volume === 0.3);
+  check('and gets its reports passed on', frame.reports().length === 1 && frame.reports()[0].volume === 0.3);
 
   frame.report({ gone: true });
   check('so does the news that the player is gone', frame.reports().length === 2 && frame.reports()[1].gone === true);
 
-  frame = load('example.com');
+  frame = load('example.com', { synced: false });
+  await tick();
   frame.report({ gone: true });
-  check('but not from a site outside the table', frame.reports().length === 0);
+  frame.report({ volume: 0.3, muted: false, playing: true });
+  check('a frame the extension does not call synced passes nothing on', frame.reports().length === 0 && frame.announced() === 0);
+
+  frame = load('www.twitch.tv', { top: false });
+  await tick();
+  frame.report({ volume: 0.3, muted: false, playing: true });
+  check('nor does a frame embedded in another page, whatever it is told', frame.reports().length === 0);
 }
 
 // ---- the extension's background script ---------------------------------------
@@ -267,6 +296,14 @@ async function background() {
 
   await settle();
   app({ type: 'hello' });
+
+  // relay.js asks for its tab's gain when a frame loads; the answer also says
+  // whether that frame speaks for a synced site.
+  const answerTo = async (sender) => { let answer; onMessage({ type: 'crosspoint:getGain' }, sender, (a) => { answer = a; }); await settle(); return answer || {}; };
+  check('the top frame of a synced site is told that it is one', (await answerTo(from(TWITCH))).synced === true);
+  check('a frame inside it and a page of another site are told they are not',
+    (await answerTo({ ...from(TWITCH), frameId: 3 })).synced === false && (await answerTo(from('https://example.com/'))).synced === false);
+
   onMessage({ type: 'crosspoint:pageVolume', volume: 0.4, muted: false, playing: true }, from(TWITCH), () => {});
   await settle();
   check("a site from the table is synced: the app shows its player's volume", shown() === 0.4);
@@ -305,6 +342,7 @@ async function background() {
 
 (async () => {
   table();
+  manifest();
   await twitch();
   await vimeo();
   await youtubeMusic();

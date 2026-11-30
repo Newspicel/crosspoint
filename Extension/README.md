@@ -72,8 +72,9 @@ sound inside the page:
   the tab's volume from the background worker and hands it to `page.js`.
 - `background.js` keeps the connection to the app, watches the tabs and stores
   the volumes for the browser session.
-- `sites.js` is the table of synced sites. It is loaded in front of each of
-  the three.
+- `sites.js` is the table of synced sites. It is loaded in front of `page.js`
+  and by `background.js`; `relay.js` asks the background whether its frame is
+  on a synced site. (A file listed for both script worlds only runs in one.)
 
 Known gaps of this approach:
 

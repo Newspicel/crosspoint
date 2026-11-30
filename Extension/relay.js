@@ -22,12 +22,15 @@
   let gain = null;
   /** True once the extension that put this copy here was reloaded or removed. */
   let orphaned = false;
-  // Only the top frame of a synced site (sites.js, which ran right before
-  // this file) has a player to report; page.js and the background apply the
-  // same rule. Checked here as well, so that no other page can start the
-  // extension's worker by sending reports.
-  const sites = globalThis['__crosspoint_sites_786a961a2be057e38ca51e90'];
-  const reportsPlayer = window === window.top && Boolean(sites && sites.siteFor(location.hostname));
+  /**
+   * True once the extension has said that this frame speaks for a synced
+   * site: the top frame of a site in sites.js, the only one with a player to
+   * report. The table itself is not here (a file runs in one world per
+   * frame, and page.js needs it in the page's), so the background, which has
+   * it, says so in its answer to ask(). Until then nothing is passed on, so
+   * that no other page can start the extension's worker by sending reports.
+   */
+  let reportsPlayer = false;
 
   function publish() {
     if (orphaned || gain === null) return;
@@ -61,7 +64,10 @@
     if (orphaned) return;
     try {
       chrome.runtime.sendMessage({ type: GET_GAIN_MESSAGE }).then(
-        (response) => accept(response && response.gain),
+        (response) => {
+          accept(response && response.gain);
+          if (response && response.synced === true) startReporting();
+        },
         () => {}, // Background not reachable: stay at the current gain.
       );
     } catch (error) {
@@ -87,7 +93,7 @@
   // The page's own player reports its volume, or that it is gone; pass it on
   // to the extension.
   function passOnReport(event) {
-    if (orphaned) return;
+    if (orphaned || !reportsPlayer) return;
     let report;
     try {
       report = JSON.parse(event.detail);
@@ -114,7 +120,18 @@
       retire();
     }
   }
-  if (reportsPlayer) document.addEventListener(SYNC_REPORT, passOnReport, true);
+
+  function startReporting() {
+    // An embedded player belongs to the page around it, whatever was said.
+    if (orphaned || window !== window.top) return;
+    if (!reportsPlayer) {
+      reportsPlayer = true;
+      document.addEventListener(SYNC_REPORT, passOnReport, true);
+    }
+    // Tell page.js this side is listening, so the player reports now, also
+    // what it reported before anybody listened.
+    document.dispatchEvent(new CustomEvent(READY_EVENT + '-relay'));
+  }
 
   // A page restored from the back/forward cache missed every change meanwhile.
   function askAfterRestore(event) {
@@ -123,6 +140,4 @@
   window.addEventListener('pageshow', askAfterRestore);
 
   ask();
-  // Tell page.js this side is listening, so a synced player reports now.
-  document.dispatchEvent(new CustomEvent(READY_EVENT + '-relay'));
 })();
