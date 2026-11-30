@@ -66,8 +66,13 @@ public final class BrowserBridgeServer {
     private var connections: [Connection] = []
     private var lastPublished: [BrowserSession] = []
 
-    public init(socketURL: URL = BrowserBridgeServer.defaultSocketURL) {
+    private let extensionVersion: String?
+
+    /// `extensionVersion` is the version of the extension shipped with the
+    /// app; connected extensions that are older reload themselves.
+    public init(socketURL: URL = BrowserBridgeServer.defaultSocketURL, extensionVersion: String? = nil) {
         self.socketURL = socketURL
+        self.extensionVersion = extensionVersion
     }
 
     deinit {
@@ -291,7 +296,7 @@ public final class BrowserBridgeServer {
         switch message {
         case .hello(let pid, let bundleID):
             connection.hello = Hello(pid: pid, bundleID: bundleID ?? ProcessBundle.bundleID(pid: pid))
-            send(BridgeProtocol.helloReply, to: connection)
+            send(BridgeProtocol.helloReply(extensionVersion: extensionVersion), to: connection)
             return true
         case .tabs(let tabs):
             connection.receive(tabs: tabs, now: Date())

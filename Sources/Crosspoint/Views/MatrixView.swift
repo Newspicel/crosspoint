@@ -352,7 +352,8 @@ private struct SystemVolume: View {
                 MuteButton(muted: device.isMuted) { model.toggleDeviceMute(uid: device.uid) }
                     .disabled(device.volume == nil)
                 if let volume = device.volume {
-                    VolumeSlider(value: volume, level: model.meters.devices[device.uid],
+                    VolumeSlider(value: volume,
+                                 level: model.state.levelMeters ? model.meters.devices[device.uid] ?? 0 : nil,
                                  muted: device.isMuted, maximum: 1) {
                         model.setDeviceVolume($0, uid: device.uid)
                     }
@@ -448,7 +449,9 @@ private struct SourceFader: View {
     var settings: SourceSettings
 
     var body: some View {
-        VolumeSlider(value: settings.volume, level: model.meters.sources[row.id] ?? 0, muted: settings.muted) {
+        VolumeSlider(value: settings.volume,
+                     level: model.state.levelMeters ? model.meters.sources[row.id] ?? 0 : nil,
+                     muted: settings.muted) {
             model.setVolume($0, for: row)
         }
     }
@@ -654,6 +657,7 @@ private struct DestinationMeter: View {
         let level = column.meterKey.flatMap { model.meters.devices[$0] } ?? 0
         SegmentMeter(position: meterPosition(level), segments: 7)
             .frame(width: 24, height: 3)
+            .opacity(model.state.levelMeters ? 1 : 0)
     }
 }
 

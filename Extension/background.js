@@ -14,6 +14,7 @@
 
 const HOST_NAME = 'app.crosspoint.bridge';
 const RECONNECT_ALARM = 'crosspoint-reconnect';
+const RELEASE_ALARM = 'crosspoint-release';
 const GAIN_MESSAGE = 'crosspoint:gain';
 const GET_GAIN_MESSAGE = 'crosspoint:getGain';
 const STATUS_MESSAGE = 'crosspoint:status';
@@ -24,8 +25,12 @@ const SNAPSHOT_DELAY_MS = 100;
 const RETRY_DELAYS_S = [1, 2, 5, 15, 30, 60];
 /** chrome.alarms does not fire sooner than this. */
 const MIN_ALARM_S = 30;
-/** How long tabs keep their volume after the app went away, to bridge an app restart. */
-const RELEASE_DELAY_MS = 8000;
+/**
+ * How long tabs keep their volume after the app went away. Long enough for
+ * the app to be restarted or updated without every quiet tab jumping to full
+ * volume; short enough that tabs do not stay quiet for good once it is gone.
+ */
+const RELEASE_DELAY_MS = 3 * 60 * 1000;
 
 const MAX_TITLE_LENGTH = 300;
 const MAX_FAVICON_URL_LENGTH = 2048;
@@ -44,7 +49,8 @@ const volumes = new Map();
  * volumes are kept and come back with the app. Mirrored in session storage.
  */
 let gainsActive = false;
-let releaseTimer = null;
+/** When the tabs go back to full volume unless the app returns; 0 = not counting. */
+let releaseAt = 0;
 
 let retryAttempt = 0;
 let retryTimer = null;
@@ -73,6 +79,25 @@ const ready = (async () => {
     if (Number.isInteger(stored.retryAttempt) && stored.retryAttempt >= 0) retryAttempt = stored.retryAttempt;
     if (typeof stored.nextAttemptAt === 'number') nextAttemptAt = stored.nextAttemptAt;
     gainsActive = stored.gainsActive === true;
+    if (typeof stored.releaseAt === 'number' && stored.releaseAt > 0) releaseAt = stored.releaseAt;
+
+    // Session storage is emptied when the extension reloads itself; what it
+    // put aside right before comes from local storage instead.
+    const { carry } = await chrome.storage.local.get('carry');
+    if (carry && typeof carry === 'object') {
+      await chrome.storage.local.remove('carry');
+      if (typeof carry.at === 'number' && Date.now() - carry.at < 60_000 && carry.volumes) {
+        for (const [key, value] of Object.entries(carry.volumes)) {
+          const tabId = Number(key);
+          if (Number.isInteger(tabId) && typeof value === 'number' && value >= 0 && value < 1) {
+            volumes.set(tabId, value);
+            storeSession({ [VOLUME_KEY + tabId]: value });
+          }
+        }
+        gainsActive = carry.gainsActive === true;
+        storeSession({ gainsActive });
+      }
+    }
   } catch (error) {
     // Start empty.
   }
@@ -129,24 +154,38 @@ function setTabMuted(tabId, muted) {
 }
 
 function activateGains() {
-  clearTimeout(releaseTimer);
-  releaseTimer = null;
+  if (releaseAt !== 0) {
+    releaseAt = 0;
+    storeSession({ releaseAt });
+    chrome.alarms.clear(RELEASE_ALARM).catch(() => {});
+  }
   if (gainsActive) return;
   gainsActive = true;
   storeSession({ gainsActive });
   pushAllGains();
 }
 
-/** Without the app nobody could turn a quiet tab up again, so let go after a moment. */
+/**
+ * Starts the countdown after which the tabs go back to full volume. Without
+ * the app nobody could turn a quiet tab up again, so they are not held for
+ * ever. An alarm, not a timer: the worker may be shut down while it waits.
+ */
 function scheduleGainRelease() {
-  if (!gainsActive || releaseTimer !== null) return;
-  releaseTimer = setTimeout(() => {
-    releaseTimer = null;
-    if (appConnected) return;
-    gainsActive = false;
-    storeSession({ gainsActive });
-    pushAllGains();
-  }, RELEASE_DELAY_MS);
+  if (!gainsActive) return;
+  if (releaseAt === 0) {
+    releaseAt = Date.now() + RELEASE_DELAY_MS;
+    storeSession({ releaseAt });
+  }
+  chrome.alarms.create(RELEASE_ALARM, { when: releaseAt });
+  releaseGainsIfDue();
+}
+
+function releaseGainsIfDue() {
+  if (appConnected || !gainsActive || releaseAt === 0 || Date.now() < releaseAt) return;
+  releaseAt = 0;
+  gainsActive = false;
+  storeSession({ gainsActive, releaseAt });
+  pushAllGains();
 }
 
 // ---------------------------------------------------------------------------
@@ -267,8 +306,33 @@ function handleAppMessage(message) {
     case 'setTabMuted':
       setTabMuted(message.tabId, message.muted);
       break;
+    case 'hello':
+      reloadIfOutdated(message.extensionVersion);
+      break;
     default:
-      break; // "hello" and anything newer than this extension.
+      break; // Anything newer than this extension.
+  }
+}
+
+/**
+ * The app keeps the extension's folder up to date and says which version it
+ * ships. If that differs from the running one, reload from the folder. Tab
+ * volumes are carried over, and one target version is only tried once, so a
+ * folder that was not updated cannot cause a reload loop.
+ */
+async function reloadIfOutdated(shipped) {
+  if (typeof shipped !== 'string' || shipped === '' || shipped === chrome.runtime.getManifest().version) return;
+  try {
+    const { reloadedFor } = await chrome.storage.local.get('reloadedFor');
+    if (reloadedFor === shipped) return;
+    await ready;
+    await chrome.storage.local.set({
+      reloadedFor: shipped,
+      carry: { volumes: Object.fromEntries(volumes), gainsActive, at: Date.now() },
+    });
+    chrome.runtime.reload();
+  } catch (error) {
+    // Keep running the version we have.
   }
 }
 
@@ -317,7 +381,10 @@ function connect() {
  * shut down; the timer covers the pauses that are shorter than an alarm can be.
  */
 function scheduleReconnect() {
-  const delay = RETRY_DELAYS_S[Math.min(retryAttempt, RETRY_DELAYS_S.length - 1)];
+  let delay = RETRY_DELAYS_S[Math.min(retryAttempt, RETRY_DELAYS_S.length - 1)];
+  // While tabs are still holding their volume for an app that just went
+  // away, keep looking for it often: it is probably being restarted.
+  if (releaseAt !== 0) delay = Math.min(delay, 5);
   retryAttempt += 1;
   nextAttemptAt = Date.now() + delay * 1000;
   storeSession({ retryAttempt, nextAttemptAt });
@@ -337,6 +404,10 @@ function armReconnect(delayMs) {
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RELEASE_ALARM) {
+    ready.then(releaseGainsIfDue);
+    return;
+  }
   if (alarm.name !== RECONNECT_ALARM) return;
   ready.then(() => {
     if (!port) connect();
@@ -346,7 +417,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Worker start: browser launch, install, or woken by an event after idling.
 ready.then(() => {
   // The app was connected when the previous worker stopped. Unless it answers
-  // again shortly, let the tabs go back to full volume.
+  // again within the grace period, let the tabs go back to full volume.
   scheduleGainRelease();
   const wait = nextAttemptAt - Date.now();
   if (wait > 0 && wait <= RETRY_DELAYS_S[RETRY_DELAYS_S.length - 1] * 1000) {

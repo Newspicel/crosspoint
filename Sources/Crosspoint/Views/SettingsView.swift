@@ -64,6 +64,10 @@ struct SettingsView: View {
                       isOn: Binding(get: { model.state.enforceDefaultInput },
                                     set: { model.setEnforceDefaultInput($0) }))
             RowDivider()
+            ToggleRow(title: "Level meters",
+                      detail: "To draw them, Crosspoint listens to every playing app while the panel is open, and macOS shows its recording indicator in the menu bar. Off, opening the panel records nothing extra.",
+                      isOn: Binding(get: { model.state.levelMeters }, set: { model.setLevelMeters($0) }))
+            RowDivider()
             ToggleRow(title: "Keep other apps off switched-off devices",
                       detail: "No app can open a device you switched off, so a switched-off microphone cannot be picked or shared by accident, and AirPods with their microphone off cannot drop into the low-quality call mode. This holds while Crosspoint is running. A device that both plays and records is only held once both sides are off.",
                       isOn: Binding(get: { model.state.blockDisabledDevices },

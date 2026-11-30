@@ -71,6 +71,7 @@ final class AppModel {
     private(set) var capturePermission: PermissionStatus = .unknown
     private(set) var microphonePermission: PermissionStatus = .unknown
     var isPinned = false
+    @ObservationIgnored private var panelVisible = false
     /// Headphone state shown in snapshots, where there is no Bluetooth.
     @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
 
@@ -90,7 +91,10 @@ final class AppModel {
         let engine = AudioEngine()
         self.store = store
         self.engine = engine
-        self.bridge = BrowserBridgeServer()
+        // The extension folder is brought up to date first, so an extension
+        // told to reload finds the new files.
+        SystemIntegration.refreshBrowserSetup()
+        self.bridge = BrowserBridgeServer(extensionVersion: SystemIntegration.bundledExtensionVersion)
         state = store.load()
         refreshPermissions()
 
@@ -126,8 +130,20 @@ final class AppModel {
     // MARK: Lifecycle
 
     func panelVisibilityChanged(_ visible: Bool) {
+        panelVisible = visible
         if visible { refreshPermissions() }
-        engine?.setMetering(visible && capturePermission == .authorized)
+        updateMetering()
+    }
+
+    /// Meters run only while someone can see them, and only if wanted: they
+    /// are what makes macOS show its recording indicator when the panel opens.
+    private func updateMetering() {
+        engine?.setMetering(panelVisible && state.levelMeters && capturePermission == .authorized)
+    }
+
+    func setLevelMeters(_ enabled: Bool) {
+        mutate { $0.levelMeters = enabled }
+        updateMetering()
     }
 
     func shutdown() {
@@ -150,7 +166,7 @@ final class AppModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.refreshPermissions()
-                self.engine?.setMetering(self.capturePermission == .authorized)
+                self.updateMetering()
                 self.engine?.refresh()
                 self.applyPlan()
             }

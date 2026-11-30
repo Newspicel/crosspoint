@@ -37,7 +37,7 @@ cp "$BIN/Crosspoint" "$BIN/CrosspointBridge" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp -R build/CrosspointDriver.driver "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/Extension"
-rsync -a --exclude '*.pem' --exclude '.DS_Store' Extension/ "$APP/Contents/Resources/Extension/"
+rsync -a --exclude '*.pem' --exclude '.DS_Store' --exclude 'test' Extension/ "$APP/Contents/Resources/Extension/"
 
 if [[ ! -f build/AppIcon.icns || Scripts/make-icon.swift -nt build/AppIcon.icns ]]; then
     echo "==> Drawing icon"

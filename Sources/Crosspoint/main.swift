@@ -13,7 +13,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setup = SetupWindowController(model: model) { [weak self] in self?.statusItem.show() }
         statusItem = StatusItemController(model: model) { [weak self] in self?.setup.show() }
         SystemIntegration.enableLaunchAtLoginOnFirstRun()
-        SystemIntegration.refreshBrowserSetup()
         if !SystemIntegration.didCompleteSetup || CommandLine.arguments.contains("--setup") {
             setup.show()
         } else if CommandLine.arguments.contains("--show") {

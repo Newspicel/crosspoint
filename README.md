@@ -71,6 +71,10 @@ swift test
 Driver/test/run.sh
 ```
 
+```bash
+node Extension/test/restart.test.js Extension/background.js
+```
+
 `plan.md` describes the design. `Crosspoint --diagnose` prints what Core
 Audio reports, and `Crosspoint --snapshot out.png` renders the panel with
 sample content.

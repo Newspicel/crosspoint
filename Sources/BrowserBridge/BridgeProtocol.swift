@@ -6,7 +6,7 @@ import Foundation
 /// host -> app       {"type":"hello","pid":123,"bundleID":"com.google.Chrome","version":1}
 /// extension -> app  {"type":"tabs","tabs":[{"id":1,"title":"…","host":"…","audible":true,
 ///                    "muted":false,"volume":1,"favIconUrl":"…"}]}
-/// app -> extension  {"type":"hello","app":"Crosspoint","version":1}   (reply to hello)
+/// app -> extension  {"type":"hello","app":"Crosspoint","version":1,"extensionVersion":"0.1.1"}   (reply to hello)
 ///                   {"type":"setTabVolume","tabId":1,"volume":0.5}
 ///                   {"type":"setTabMuted","tabId":1,"muted":true}
 ///
@@ -72,8 +72,17 @@ enum BridgeProtocol {
 
     // MARK: Outgoing
 
-    static var helloReply: String {
-        "{\"type\":\"hello\",\"app\":\"Crosspoint\",\"version\":\(version)}"
+    static var helloReply: String { helloReply(extensionVersion: nil) }
+
+    /// `extensionVersion` is the version of the extension the app ships. An
+    /// extension that is older reloads itself from its folder.
+    static func helloReply(extensionVersion: String?) -> String {
+        var reply = "{\"type\":\"hello\",\"app\":\"Crosspoint\",\"version\":\(version)"
+        if let extensionVersion, !extensionVersion.isEmpty, extensionVersion.count <= 32,
+           extensionVersion.allSatisfy({ $0.isNumber || $0 == "." }) {
+            reply += ",\"extensionVersion\":\"\(extensionVersion)\""
+        }
+        return reply + "}"
     }
 
     /// `volume` must be finite; it is clamped to 0...1.

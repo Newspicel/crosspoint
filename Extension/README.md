@@ -42,9 +42,14 @@ popup has a button to retry at once.
   Web Store, the built-in PDF viewer, and `file://` pages unless "Allow access
   to file URLs" is on. Mute works everywhere.
 - **Private windows** are only covered if you allow the extension there.
-- Tab volumes only apply while Crosspoint is running. A few seconds after the
-  app quits, tabs return to full volume, and the values come back when it
-  starts again. Mutes stay, since the browser shows and controls them itself.
+- Tab volumes only apply while Crosspoint is around. If it quits, tabs keep
+  their volume for three minutes, so restarting or updating the app does not
+  make a quiet tab jump to full volume. After that they return to full
+  volume, and the values come back when the app starts again. Mutes stay,
+  since the browser shows and controls them itself.
+- Crosspoint keeps this folder up to date and tells the extension when it
+  ships a newer version. The extension then reloads itself and keeps the
+  tab volumes.
 - Tab volumes are forgotten when the browser quits.
 
 ## How the volume works

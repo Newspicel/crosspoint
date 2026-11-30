@@ -183,8 +183,22 @@ enum SystemIntegration {
     /// Keeps an existing browser setup working after the app was moved or
     /// updated. Does nothing if the user never set browsers up.
     static func refreshBrowserSetup() {
-        guard UserDefaults.standard.bool(forKey: "didPrepareBrowsers") else { return }
+        // "Set up before" is read from what is there, not only from our own
+        // flag: the folder or a registered browser is proof enough.
+        let wasSetUp = UserDefaults.standard.bool(forKey: "didPrepareBrowsers")
+            || FileManager.default.fileExists(atPath: extensionFolder.path)
+            || NativeHostInstaller.detectedBrowsers().contains(where: \.isInstalled)
+        guard wasSetUp else { return }
         prepareBrowsers()
+    }
+
+    /// Version of the extension inside the app bundle.
+    static var bundledExtensionVersion: String? {
+        guard let manifest = bundledExtension?.appendingPathComponent("manifest.json"),
+              let data = try? Data(contentsOf: manifest),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return json["version"] as? String
     }
 
     /// Opens the browser's own extensions page, where "Load unpacked" lives.

@@ -87,6 +87,10 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// exclusively. This is what stops Bluetooth headphones from dropping
     /// into their low-quality call mode when some app opens their microphone.
     public var blockDisabledDevices = true
+    /// Draw level meters. They need Crosspoint to listen to every playing
+    /// app while the panel is open, which makes macOS show its recording
+    /// indicator. Without them, opening the panel records nothing extra.
+    public var levelMeters = true
     /// Apps that have listened on the virtual mic before. A new listener is
     /// given the system microphone once, so an app that records Crosspoint
     /// Mic is never silent by surprise; what the user does with that pin
@@ -111,6 +115,7 @@ public struct RoutingState: Codable, Equatable, Sendable {
         disabledInputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledInputs) ?? []
         blockDisabledDevices = try values.decodeIfPresent(Bool.self, forKey: .blockDisabledDevices) ?? true
         knownListeners = try values.decodeIfPresent(Set<String>.self, forKey: .knownListeners) ?? []
+        levelMeters = try values.decodeIfPresent(Bool.self, forKey: .levelMeters) ?? true
         virtualMicIsSystemInput = try values.decodeIfPresent(Bool.self, forKey: .virtualMicIsSystemInput) ?? false
     }
 
