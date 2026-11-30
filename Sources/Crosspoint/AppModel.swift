@@ -81,7 +81,7 @@ final class AppModel {
     @ObservationIgnored private let store: StateStore?
     @ObservationIgnored private let bridge: BrowserBridgeServer?
 
-    static var supportDirectory: URL {
+    nonisolated static var supportDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Crosspoint", isDirectory: true)
     }
@@ -105,6 +105,11 @@ final class AppModel {
             self.meters.devices = engine.levels.devices
         }
         engine.start()
+        // Read once at launch, so the mic mode control has something to
+        // show. It is not asked again until that control is used.
+        if let mode = MicrophoneMode.current(for: MicrophoneMode.ownBundleID) {
+            UserDefaults.standard.set(mode.rawValue, forKey: "micMode." + MicrophoneMode.ownBundleID)
+        }
 
         bridge?.onSessionsChanged = { [weak self] sessions in self?.sessions = sessions }
         do {
@@ -144,6 +149,15 @@ final class AppModel {
     func setLevelMeters(_ enabled: Bool) {
         mutate { $0.levelMeters = enabled }
         updateMetering()
+    }
+
+    /// Writes what the engine is doing right now next to the settings
+    /// file. Triggered from outside with `Crosspoint --status`.
+    func writeLiveReport() {
+        guard let engine else { return }
+        let text = "panel \(panelVisible ? "open" : "closed"), level meters \(state.levelMeters ? "on" : "off")\n"
+            + engine.liveReport() + "\n"
+        try? text.write(to: Self.supportDirectory.appendingPathComponent("status.txt"), atomically: true, encoding: .utf8)
     }
 
     func shutdown() {

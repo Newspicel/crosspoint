@@ -40,6 +40,7 @@ enum Snapshot {
         ]
 
         var state = RoutingState()
+        state.levelMeters = true   // the sample shows them
         state.outputPriority = ["airpods", "scarlett", "speakers", "display"]
         state.inputPriority = ["scarlett", "mic", "phone"]
         state.setEnabled(false, uid: "display", input: false)

@@ -76,8 +76,9 @@ node Extension/test/restart.test.js Extension/background.js
 ```
 
 `plan.md` describes the design. `Crosspoint --diagnose` prints what Core
-Audio reports, and `Crosspoint --snapshot out.png` renders the panel with
-sample content.
+Audio reports, `Crosspoint --status` asks the running app what it is
+recording right now, and `Crosspoint --snapshot out.png` renders the panel
+with sample content.
 
 ## License
 

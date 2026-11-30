@@ -344,6 +344,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(state.disabledOutputs.isEmpty && state.disabledInputs.isEmpty)
         #expect(state.blockDisabledDevices)
         #expect(state.knownListeners.isEmpty)
+        #expect(!state.levelMeters)
     }
 }
 

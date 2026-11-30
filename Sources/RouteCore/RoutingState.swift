@@ -88,9 +88,10 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// into their low-quality call mode when some app opens their microphone.
     public var blockDisabledDevices = true
     /// Draw level meters. They need Crosspoint to listen to every playing
-    /// app while the panel is open, which makes macOS show its recording
-    /// indicator. Without them, opening the panel records nothing extra.
-    public var levelMeters = true
+    /// app while the panel is open, and macOS puts its recording indicator
+    /// back into the menu bar each time that starts. Off by default, so
+    /// that just opening the panel records nothing.
+    public var levelMeters = false
     /// Apps that have listened on the virtual mic before. A new listener is
     /// given the system microphone once, so an app that records Crosspoint
     /// Mic is never silent by surprise; what the user does with that pin
@@ -115,7 +116,7 @@ public struct RoutingState: Codable, Equatable, Sendable {
         disabledInputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledInputs) ?? []
         blockDisabledDevices = try values.decodeIfPresent(Bool.self, forKey: .blockDisabledDevices) ?? true
         knownListeners = try values.decodeIfPresent(Set<String>.self, forKey: .knownListeners) ?? []
-        levelMeters = try values.decodeIfPresent(Bool.self, forKey: .levelMeters) ?? true
+        levelMeters = try values.decodeIfPresent(Bool.self, forKey: .levelMeters) ?? false
         virtualMicIsSystemInput = try values.decodeIfPresent(Bool.self, forKey: .virtualMicIsSystemInput) ?? false
     }
 

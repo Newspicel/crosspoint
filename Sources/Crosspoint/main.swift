@@ -2,6 +2,9 @@ import AppKit
 import AudioPlatform
 import SwiftUI
 
+/// Sent by `Crosspoint --status` to the running instance.
+let statusRequest = Notification.Name("app.crosspoint.Crosspoint.statusRequest")
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: AppModel!
@@ -13,6 +16,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setup = SetupWindowController(model: model) { [weak self] in self?.statusItem.show() }
         statusItem = StatusItemController(model: model) { [weak self] in self?.setup.show() }
         SystemIntegration.enableLaunchAtLoginOnFirstRun()
+        DistributedNotificationCenter.default().addObserver(
+            forName: statusRequest, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model.writeLiveReport() }
+        }
         if !SystemIntegration.didCompleteSetup || CommandLine.arguments.contains("--setup") {
             setup.show()
         } else if CommandLine.arguments.contains("--show") {
@@ -63,6 +71,22 @@ if arguments.contains("--measure") {
         }
     }
     exit(0)
+}
+
+if arguments.contains("--status") {
+    // Asks the running Crosspoint what it is recording right now and prints it.
+    let file = AppModel.supportDirectory.appendingPathComponent("status.txt")
+    try? FileManager.default.removeItem(at: file)
+    DistributedNotificationCenter.default().postNotificationName(statusRequest, object: nil, deliverImmediately: true)
+    for _ in 0..<20 {
+        usleep(100_000)
+        if let text = try? String(contentsOf: file, encoding: .utf8) {
+            print(text, terminator: "")
+            exit(0)
+        }
+    }
+    print("Crosspoint is not running, or did not answer.")
+    exit(1)
 }
 
 if arguments.contains("--diagnose") {

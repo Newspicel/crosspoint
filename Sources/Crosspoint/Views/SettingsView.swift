@@ -65,7 +65,7 @@ struct SettingsView: View {
                                     set: { model.setEnforceDefaultInput($0) }))
             RowDivider()
             ToggleRow(title: "Level meters",
-                      detail: "To draw them, Crosspoint listens to every playing app while the panel is open, and macOS shows its recording indicator in the menu bar. Off, opening the panel records nothing extra.",
+                      detail: "Shows a live level under every fader. To draw them, Crosspoint has to listen to every playing app while the panel is open, and macOS puts its recording indicator back into the menu bar each time.",
                       isOn: Binding(get: { model.state.levelMeters }, set: { model.setLevelMeters($0) }))
             RowDivider()
             ToggleRow(title: "Keep other apps off switched-off devices",

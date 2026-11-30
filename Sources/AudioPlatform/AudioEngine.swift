@@ -142,6 +142,28 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     public func level(of source: EndpointID) -> Float { levels.sources[source] ?? 0 }
     public func level(ofDevice uid: String) -> Float { levels.devices[uid] ?? 0 }
 
+    /// What the running engine is recording and playing right now, as
+    /// plain text. Unlike `diagnosticReport` this is the live state of this
+    /// instance, including the private taps no other process can see.
+    public func liveReport() -> String {
+        queue.sync {
+            var lines = ["metering: \(metering ? "on" : "off")"]
+            let taps = captures.values.filter { $0.tap != nil }
+            lines.append("recording \(taps.count) app(s) through taps:")
+            for capture in taps.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
+                let purpose = capture.tap?.muted == true ? "managed (its own output is silenced)" : "meter only"
+                lines.append("  \(capture.id.rawValue): \(purpose), \(capture.routes.count) route(s)")
+            }
+            let inputs = captures.values.filter { $0.tap == nil }
+            lines.append("recording \(inputs.count) microphone(s):")
+            for capture in inputs.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
+                lines.append("  \(capture.id.rawValue): \(capture.routes.count) route(s)")
+            }
+            lines.append("playing into \(sinks.count) output(s), holding \(locks.count) switched-off device(s)")
+            return lines.joined(separator: "\n")
+        }
+    }
+
     /// Plain-text listing of what Core Audio reports. For `--diagnose`.
     public static func diagnosticReport() -> String {
         let devices = DeviceCatalog.snapshot()
