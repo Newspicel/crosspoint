@@ -12,6 +12,11 @@
   const READY_EVENT = EVENT + '-ready';
   const GAIN_MESSAGE = 'crosspoint:gain';
   const GET_GAIN_MESSAGE = 'crosspoint:getGain';
+  // For sites whose own volume is synced with the tab's slider (see page.js).
+  const SYNC_REPORT = EVENT + '-page-volume';
+  const SYNC_SET = EVENT + '-set-page-volume';
+  const PAGE_VOLUME_MESSAGE = 'crosspoint:pageVolume';
+  const SET_PAGE_VOLUME_MESSAGE = 'crosspoint:setPageVolume';
 
   /** Last gain received from the background, null until the first answer. */
   let gain = null;
@@ -44,11 +49,35 @@
 
   try {
     chrome.runtime.onMessage.addListener((message) => {
-      if (message && message.type === GAIN_MESSAGE) accept(message.gain);
+      if (!message) return;
+      if (message.type === GAIN_MESSAGE) accept(message.gain);
+      if (message.type === SET_PAGE_VOLUME_MESSAGE && typeof message.volume === 'number') {
+        document.dispatchEvent(new CustomEvent(SYNC_SET, { detail: message.volume }));
+      }
     });
   } catch (error) {
     // Orphaned, see above.
   }
+
+  // The page's own player reports its volume; pass it on to the extension.
+  document.addEventListener(SYNC_REPORT, (event) => {
+    let report;
+    try {
+      report = JSON.parse(event.detail);
+    } catch (error) {
+      return;
+    }
+    if (!report || typeof report.volume !== 'number' || !Number.isFinite(report.volume)) return;
+    try {
+      chrome.runtime.sendMessage({
+        type: PAGE_VOLUME_MESSAGE,
+        volume: Math.min(1, Math.max(0, report.volume)),
+        muted: report.muted === true,
+      }).catch(() => {});
+    } catch (error) {
+      // Orphaned.
+    }
+  }, true);
 
   // A page restored from the back/forward cache missed every change meanwhile.
   window.addEventListener('pageshow', (event) => {
@@ -56,4 +85,6 @@
   });
 
   ask();
+  // Tell page.js this side is listening, so a synced player reports now.
+  document.dispatchEvent(new CustomEvent(READY_EVENT + '-relay'));
 })();

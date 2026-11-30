@@ -386,6 +386,82 @@
     if (Number.isFinite(value)) setTabGain(value);
   }, true);
 
+  // ---------------------------------------------------------------------
+  // Sites whose own volume is kept in step with the tab's slider
+  // ---------------------------------------------------------------------
+  //
+  // On most pages the tab gain is a separate stage the page never notices.
+  // That cannot be turned into "the page's own slider" in general: a player
+  // owns its volume and overrides what is set from outside. Where a player
+  // offers a way to set its volume properly, the two are synced instead:
+  // the slider in Crosspoint is the player's slider. YouTube is one of
+  // those; its player element has getVolume/setVolume/isMuted/unMute.
+
+  const SYNC_REPORT = EVENT + '-page-volume';
+  const SYNC_SET = EVENT + '-set-page-volume';
+
+  function syncedPlayer() {
+    if (window !== window.top) return null; // An embedded player belongs to the page around it.
+    if (!/(^|\.)youtube\.com$/.test(location.hostname)) return null;
+    const player = document.getElementById('movie_player');
+    return player && typeof player.getVolume === 'function' && typeof player.setVolume === 'function'
+      ? player
+      : null;
+  }
+
+  let lastReport = null;
+
+  function reportPageVolume() {
+    const player = syncedPlayer();
+    if (!player) return;
+    let volume;
+    let muted = false;
+    try {
+      volume = player.getVolume() / 100;
+      muted = typeof player.isMuted === 'function' && player.isMuted() === true;
+    } catch (error) {
+      return;
+    }
+    if (!Number.isFinite(volume)) return;
+    volume = Math.min(1, Math.max(0, volume));
+    const report = JSON.stringify({ volume, muted });
+    if (report === lastReport) return;
+    lastReport = report;
+    // A string survives the trip between the two JavaScript worlds as is.
+    document.dispatchEvent(new CustomEvent(SYNC_REPORT, { detail: report }));
+  }
+
+  document.addEventListener(SYNC_SET, (event) => {
+    const value = Number(event.detail);
+    const player = syncedPlayer();
+    if (!player || !Number.isFinite(value)) return;
+    try {
+      const volume = Math.min(1, Math.max(0, value));
+      if (volume > 0 && typeof player.isMuted === 'function' && player.isMuted() && typeof player.unMute === 'function') {
+        player.unMute();
+      }
+      player.setVolume(Math.round(volume * 100));
+    } catch (error) {
+      // The player changed under us; the next report tells the truth.
+    }
+    lastReport = null;
+    setTimeout(reportPageVolume, 60);
+  }, true);
+
+  // The player's slider, its mute button and its keyboard shortcuts all end
+  // in a volumechange on the video element.
+  document.addEventListener('volumechange', reportPageVolume, true);
+  // The player appears late, and YouTube swaps pages without reloading.
+  document.addEventListener('play', reportPageVolume, true);
+  document.addEventListener('yt-navigate-finish', () => {
+    lastReport = null;
+    reportPageVolume();
+  }, true);
+  document.addEventListener(READY_EVENT + '-relay', () => {
+    lastReport = null;
+    reportPageVolume();
+  }, true);
+
   // Tell relay.js we are listening, in case it got the gain before we existed.
   document.dispatchEvent(new CustomEvent(READY_EVENT));
 })();

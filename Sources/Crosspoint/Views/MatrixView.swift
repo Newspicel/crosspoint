@@ -313,52 +313,43 @@ private struct Corner: View {
 /// The microphone mode macOS applies to one app's recording. With no app
 /// given it is Crosspoint's own.
 ///
-/// macOS is only asked about the mode when this is clicked. Asking on its
-/// own, every time the panel opens, appears to make macOS put its
-/// microphone item back into the menu bar. So the label shows the mode as
-/// it was the last time the menu was used here, which can be out of date
-/// if it was changed in Control Center since.
+/// The label is read live, so it follows a change made in the system's own
+/// microphone menu. Reading and changing the mode makes macOS show that
+/// menu's item in the menu bar; that is macOS's doing and accepted here in
+/// exchange for the two staying in step.
 private struct MicModeMenu: View {
-    var bundleID: String
-    @AppStorage private var remembered: Int
+    var bundleID: String = MicrophoneMode.ownBundleID
     @State private var hovering = false
 
-    init(bundleID: String = MicrophoneMode.ownBundleID) {
-        self.bundleID = bundleID
-        _remembered = AppStorage(wrappedValue: -1, "micMode." + bundleID)
-    }
-
     var body: some View {
-        Button(action: showMenu) {
-            HStack(spacing: 3) {
-                Text(MicrophoneMode(rawValue: remembered)?.title ?? "Choose")
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let current = MicrophoneMode.current(for: bundleID)
+            Button { showMenu(current: current) } label: {
+                HStack(spacing: 3) {
+                    Text(current?.title ?? "Standard")
+                        .font(.system(size: 11, weight: .medium))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hovering ? Color.hoverFill : .clear))
+                .padding(.horizontal, -5)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(hovering ? Color.hoverFill : .clear))
-            .padding(.horizontal, -5)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .focusable(false)
+            .onHover { hovering = $0 }
+            .help("Microphone mode macOS applies to this recording")
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .onHover { hovering = $0 }
-        .help("Microphone mode macOS applies to this recording")
     }
 
-    private func showMenu() {
-        let current = MicrophoneMode.current(for: bundleID)
-        remembered = current?.rawValue ?? -1
+    private func showMenu(current: MicrophoneMode?) {
         let menu = NSMenu()
         for mode in MicrophoneMode.supported(for: bundleID) {
-            let item = ClosureMenuItem(title: mode.title) {
-                MicrophoneMode.set(mode, for: bundleID)
-                remembered = mode.rawValue
-            }
+            let item = ClosureMenuItem(title: mode.title) { MicrophoneMode.set(mode, for: bundleID) }
             item.state = mode == current ? .on : .off
             menu.addItem(item)
         }

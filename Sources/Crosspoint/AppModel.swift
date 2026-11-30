@@ -105,11 +105,6 @@ final class AppModel {
             self.meters.devices = engine.levels.devices
         }
         engine.start()
-        // Read once at launch, so the mic mode control has something to
-        // show. It is not asked again until that control is used.
-        if let mode = MicrophoneMode.current(for: MicrophoneMode.ownBundleID) {
-            UserDefaults.standard.set(mode.rawValue, forKey: "micMode." + MicrophoneMode.ownBundleID)
-        }
 
         bridge?.onSessionsChanged = { [weak self] sessions in self?.sessions = sessions }
         do {

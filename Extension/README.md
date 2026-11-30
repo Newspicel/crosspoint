@@ -47,6 +47,10 @@ popup has a button to retry at once.
   make a quiet tab jump to full volume. After that they return to full
   volume, and the values come back when the app starts again. Mutes stay,
   since the browser shows and controls them itself.
+- **YouTube is synced.** On youtube.com the tab's slider in Crosspoint is
+  YouTube's own volume slider: moving either one moves the other. Other
+  sites keep a separate volume stage, because their players do not offer a
+  dependable way to set their volume from outside.
 - Crosspoint keeps this folder up to date and tells the extension when it
   ships a newer version. The extension then reloads itself and keeps the
   tab volumes.

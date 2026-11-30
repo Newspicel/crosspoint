@@ -19,6 +19,8 @@ const GAIN_MESSAGE = 'crosspoint:gain';
 const GET_GAIN_MESSAGE = 'crosspoint:getGain';
 const STATUS_MESSAGE = 'crosspoint:status';
 const RECONNECT_MESSAGE = 'crosspoint:reconnect';
+const PAGE_VOLUME_MESSAGE = 'crosspoint:pageVolume';
+const SET_PAGE_VOLUME_MESSAGE = 'crosspoint:setPageVolume';
 
 const SNAPSHOT_DELAY_MS = 100;
 /** Seconds to wait before reconnect attempt 1, 2, 3, … (the last one repeats). */
@@ -35,6 +37,7 @@ const RELEASE_DELAY_MS = 3 * 60 * 1000;
 const MAX_TITLE_LENGTH = 300;
 const MAX_FAVICON_URL_LENGTH = 2048;
 const VOLUME_KEY = 'volume:';
+const SYNC_KEY = 'sync:';
 
 /** The native messaging port, or null. Open does not mean the app answered yet. */
 let port = null;
@@ -44,6 +47,12 @@ let lastError = '';
 
 /** tabId -> volume below 1. Mirrored in chrome.storage.session so it survives a worker restart. */
 const volumes = new Map();
+/**
+ * tabId -> { volume, muted } for tabs whose page reports its own player
+ * volume (YouTube). For those the slider in the app is the player's own
+ * slider, and the separate gain stage stays at 1. Mirrored in session storage.
+ */
+const synced = new Map();
 /**
  * False while the app is gone: tabs then play at full volume, the stored
  * volumes are kept and come back with the app. Mirrored in session storage.
@@ -70,6 +79,13 @@ const ready = (async () => {
   try {
     const stored = await chrome.storage.session.get(null);
     for (const [key, value] of Object.entries(stored)) {
+      if (key.startsWith(SYNC_KEY)) {
+        const tabId = Number(key.slice(SYNC_KEY.length));
+        if (Number.isInteger(tabId) && value && typeof value.volume === 'number') {
+          synced.set(tabId, { volume: value.volume, muted: value.muted === true });
+        }
+        continue;
+      }
       if (!key.startsWith(VOLUME_KEY)) continue;
       const tabId = Number(key.slice(VOLUME_KEY.length));
       if (Number.isInteger(tabId) && typeof value === 'number' && value >= 0 && value < 1) {
@@ -112,6 +128,9 @@ function storeSession(items) {
 // ---------------------------------------------------------------------------
 
 function effectiveGain(tabId) {
+  // A synced tab is turned down by its own player; doing it here as well
+  // would apply the volume twice.
+  if (synced.has(tabId)) return 1;
   if (!gainsActive) return 1;
   const volume = volumes.get(tabId);
   return volume === undefined ? 1 : volume;
@@ -133,10 +152,40 @@ function forgetVolume(tabId) {
   chrome.storage.session.remove(VOLUME_KEY + tabId).catch(() => {});
 }
 
+function forgetSync(tabId) {
+  if (!synced.delete(tabId)) return;
+  chrome.storage.session.remove(SYNC_KEY + tabId).catch(() => {});
+}
+
+/** The page's own player says what its volume is. */
+function pageVolumeReported(tabId, volume, muted) {
+  const previous = synced.get(tabId);
+  if (previous && previous.volume === volume && previous.muted === muted) return;
+  const entry = { volume, muted };
+  synced.set(tabId, entry);
+  storeSession({ [SYNC_KEY + tabId]: entry });
+  if (!previous) {
+    // From now on the player's volume is the tab's volume.
+    forgetVolume(tabId);
+    pushGain(tabId);
+  }
+  scheduleSnapshot();
+}
+
 async function setTabVolume(tabId, value) {
   if (!Number.isInteger(tabId) || typeof value !== 'number' || !Number.isFinite(value)) return;
   await ready;
   const volume = Math.min(1, Math.max(0, value));
+  if (synced.has(tabId)) {
+    // Hand it to the page's player. Shown at once; the player's own report
+    // follows and has the last word.
+    const entry = { volume, muted: volume > 0 ? false : synced.get(tabId).muted };
+    synced.set(tabId, entry);
+    storeSession({ [SYNC_KEY + tabId]: entry });
+    chrome.tabs.sendMessage(tabId, { type: SET_PAGE_VOLUME_MESSAGE, volume }, { frameId: 0 }).catch(() => {});
+    scheduleSnapshot();
+    return;
+  }
   if (volume >= 0.999) {
     forgetVolume(tabId);
   } else {
@@ -192,6 +241,11 @@ function releaseGainsIfDue() {
 // Tab snapshot
 // ---------------------------------------------------------------------------
 
+/** Sites whose own player volume is kept in step with the tab's slider. */
+function isSyncedSite(url) {
+  return /(^|\.)youtube\.com$/.test(hostOf(url));
+}
+
 function hostOf(url) {
   if (typeof url !== 'string' || url === '') return '';
   try {
@@ -222,10 +276,21 @@ async function buildSnapshot() {
     if (!Number.isInteger(tab.id) || tab.id < 0) continue;
     existing.add(tab.id);
     const stored = volumes.get(tab.id);
-    const volume = stored === undefined ? 1 : stored;
+    const page = synced.get(tab.id);
     const audible = tab.audible === true;
     const muted = Boolean(tab.mutedInfo && tab.mutedInfo.muted);
-    if (!audible && !muted && volume === 1) continue;
+    let volume;
+    if (page) {
+      // The player's own volume. A player muted with its own button shows
+      // as 0; it is not the browser's tab mute.
+      volume = page.muted ? 0 : page.volume;
+      // Listed while it plays or is tab-muted. YouTube remembers its volume
+      // for every tab, so "not at 100 %" says nothing about this one.
+      if (!audible && !muted) continue;
+    } else {
+      volume = stored === undefined ? 1 : stored;
+      if (!audible && !muted && volume === 1) continue;
+    }
     const entry = {
       id: tab.id,
       title: cleanTitle(tab.title),
@@ -241,6 +306,9 @@ async function buildSnapshot() {
   }
   for (const tabId of [...volumes.keys()]) {
     if (!existing.has(tabId)) forgetVolume(tabId);
+  }
+  for (const tabId of [...synced.keys()]) {
+    if (!existing.has(tabId)) forgetSync(tabId);
   }
   return { type: 'tabs', tabs: list };
 }
@@ -432,13 +500,21 @@ ready.then(() => {
 // ---------------------------------------------------------------------------
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (typeof changeInfo.url === 'string' && synced.has(tabId) && !isSyncedSite(changeInfo.url)) {
+    // The tab left the synced site: back to the separate gain stage.
+    forgetSync(tabId);
+    pushGain(tabId);
+    scheduleSnapshot();
+  }
   if ('audible' in changeInfo || 'mutedInfo' in changeInfo) {
     scheduleSnapshot();
     return;
   }
   if ('title' in changeInfo || 'favIconUrl' in changeInfo || 'url' in changeInfo) {
     // Only tabs that are in the snapshot matter.
-    if (tab.audible || (tab.mutedInfo && tab.mutedInfo.muted) || volumes.has(tabId)) scheduleSnapshot();
+    if (tab.audible || (tab.mutedInfo && tab.mutedInfo.muted) || volumes.has(tabId) || synced.has(tabId)) {
+      scheduleSnapshot();
+    }
   }
 });
 
@@ -449,6 +525,7 @@ chrome.tabs.onCreated.addListener(() => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   ready.then(() => {
     forgetVolume(tabId);
+    forgetSync(tabId);
     scheduleSnapshot();
   });
 });
@@ -486,6 +563,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tabId = sender.tab && sender.tab.id;
       ready.then(() => sendResponse({ gain: Number.isInteger(tabId) ? effectiveGain(tabId) : 1 }));
       return true;
+    }
+    case PAGE_VOLUME_MESSAGE: {
+      // Only the top frame of a synced site speaks for its tab.
+      const tabId = sender.tab && sender.tab.id;
+      if (!Number.isInteger(tabId) || sender.frameId !== 0 || !isSyncedSite(sender.url || (sender.tab && sender.tab.url))) return false;
+      if (typeof message.volume !== 'number' || !Number.isFinite(message.volume)) return false;
+      const volume = Math.min(1, Math.max(0, message.volume));
+      ready.then(() => pageVolumeReported(tabId, volume, message.muted === true));
+      return false;
     }
     case STATUS_MESSAGE:
       ready.then(() => sendResponse(status()));

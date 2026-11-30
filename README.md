@@ -22,7 +22,7 @@ output is a column. Put a pin where two should meet.
   unused, and closed to every other app. AirPods with their microphone off
   cannot drop into call quality.
 - **Browser tabs.** A small extension gives every playing tab in a Chromium
-  browser its own volume.
+  browser its own volume. On YouTube it is YouTube's own slider.
 - **AirPods.** Listening mode and battery in the output's controls.
 
 Requires macOS 27 on Apple Silicon.
@@ -73,6 +73,10 @@ Driver/test/run.sh
 
 ```bash
 node Extension/test/restart.test.js Extension/background.js
+```
+
+```bash
+node Extension/test/youtube.test.js Extension
 ```
 
 `plan.md` describes the design. `Crosspoint --diagnose` prints what Core
