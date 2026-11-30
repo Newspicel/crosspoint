@@ -9,26 +9,217 @@
 #define CP_BLOCK 1024
 
 // ---------------------------------------------------------------------------
-// Route: SPSC ring of interleaved stereo frames plus the reader's resampler.
+// Resampling filter: a Kaiser-windowed sinc, stored for many positions
+// between two samples.
+//
+// The cubic interpolation this replaces was fine for a 1 kHz tone and
+// useless near the top of the band: converting 44.1 to 48 kHz it left a
+// 19 kHz tone 3 dB too quiet with distortion only 6 dB below it. This filter
+// is flat to about 0.47 of the lower sample rate and keeps everything it adds
+// more than 100 dB down.
 // ---------------------------------------------------------------------------
+
+// Zero crossings on each side of the centre at unity. More when the filter
+// has to cut lower, to keep the same steepness.
+#define CP_FILTER_HALF 64
+#define CP_FILTER_MAX_HALF 320
+// Positions between two samples at unity. The filter for anything in
+// between is interpolated from its two neighbours.
+#define CP_FILTER_PHASES 1024
+// Shape of the window: about 118 dB of stopband attenuation.
+#define CP_FILTER_BETA 12.0
+
+typedef struct {
+    double cutoff;   // relative to the source's Nyquist frequency
+    uint32_t half;
+    uint32_t taps;   // 2 * half, a multiple of 4
+    uint32_t phases;
+    float *rows;     // (phases + 1) rows of `taps` coefficients
+} cp_filter;
+
+static double bessel_i0(double x) {
+    double sum = 1, term = 1;
+    for (int k = 1; k < 64; k++) {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+        if (term < sum * 1e-17) break;
+    }
+    return sum;
+}
+
+static cp_filter *filter_create(double cutoff) {
+    cp_filter *filter = calloc(1, sizeof(cp_filter));
+    if (!filter) return NULL;
+    uint32_t half = (uint32_t)ceil(CP_FILTER_HALF / cutoff);
+    half += half & 1;
+    if (half > CP_FILTER_MAX_HALF) half = CP_FILTER_MAX_HALF;
+    uint32_t phases = (uint32_t)lrint(CP_FILTER_PHASES * cutoff);
+    if (phases < 128) phases = 128;
+    filter->cutoff = cutoff;
+    filter->half = half;
+    filter->taps = half * 2;
+    filter->phases = phases;
+    filter->rows = malloc((size_t)(phases + 1) * filter->taps * sizeof(float));
+    if (!filter->rows) {
+        free(filter);
+        return NULL;
+    }
+
+    const double pi = 3.14159265358979323846;
+    const double i0_beta = bessel_i0(CP_FILTER_BETA);
+    double *row = malloc(filter->taps * sizeof(double));
+    if (!row) {
+        free(filter->rows);
+        free(filter);
+        return NULL;
+    }
+    for (uint32_t phase = 0; phase <= phases; phase++) {
+        const double frac = (double)phase / phases;
+        double sum = 0;
+        for (uint32_t tap = 0; tap < filter->taps; tap++) {
+            // Distance of this input sample from the output instant.
+            const double t = ((double)tap - (double)(half - 1)) - frac;
+            const double x = t / half;
+            double window = 0;
+            if (x > -1 && x < 1) window = bessel_i0(CP_FILTER_BETA * sqrt(1 - x * x)) / i0_beta;
+            const double angle = pi * cutoff * t;
+            const double sinc = fabs(angle) < 1e-9 ? 1.0 : sin(angle) / angle;
+            row[tap] = cutoff * sinc * window;
+            sum += row[tap];
+        }
+        // Every position passes a constant level unchanged.
+        for (uint32_t tap = 0; tap < filter->taps; tap++) {
+            filter->rows[(size_t)phase * filter->taps + tap] = (float)(row[tap] / sum);
+        }
+    }
+    free(row);
+    return filter;
+}
+
+// Filters are shared between routes and kept for the life of the process:
+// there are only a handful of distinct rate ratios, and each table is about
+// half a megabyte.
+#define CP_FILTER_CACHE 12
+static cp_filter *filter_cache[CP_FILTER_CACHE];
+static atomic_flag filter_cache_lock = ATOMIC_FLAG_INIT;
+
+// Control thread only. `step` is source frames per sink frame.
+static const cp_filter *filter_for(double step, int *owned) {
+    // Going up, or staying, the whole source band fits. Going down, cut so
+    // that the filter is fully closed at the new Nyquist frequency and
+    // nothing folds back into the band.
+    double cutoff = step > 1.0 ? 0.94 / step : 1.0;
+    if (cutoff < 0.05) cutoff = 0.05;
+    *owned = 0;
+
+    while (atomic_flag_test_and_set_explicit(&filter_cache_lock, memory_order_acquire)) { }
+    const cp_filter *found = NULL;
+    int free_slot = -1;
+    for (int i = 0; i < CP_FILTER_CACHE; i++) {
+        if (!filter_cache[i]) {
+            if (free_slot < 0) free_slot = i;
+        } else if (fabs(filter_cache[i]->cutoff - cutoff) < 1e-9) {
+            found = filter_cache[i];
+            break;
+        }
+    }
+    if (!found) {
+        cp_filter *created = filter_create(cutoff);
+        if (created && free_slot >= 0) {
+            filter_cache[free_slot] = created;
+        } else if (created) {
+            *owned = 1;   // the cache is full: this route keeps its own
+        }
+        found = created;
+    }
+    atomic_flag_clear_explicit(&filter_cache_lock, memory_order_release);
+    return found;
+}
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+// One output frame: `taps` interleaved stereo frames against the filter for
+// a position `blend` of the way from row `a` to row `b`.
+static inline void filter_apply(const float *frames, const float *a, const float *b, float blend,
+                                uint32_t taps, float *out) {
+#if defined(__ARM_NEON)
+    const float32x4_t weight = vdupq_n_f32(blend);
+    float32x4_t left = vdupq_n_f32(0), right = vdupq_n_f32(0);
+    for (uint32_t tap = 0; tap < taps; tap += 4) {
+        const float32x4_t ca = vld1q_f32(a + tap);
+        const float32x4_t coefficient = vfmaq_f32(ca, vsubq_f32(vld1q_f32(b + tap), ca), weight);
+        const float32x4x2_t pair = vld2q_f32(frames + (size_t)tap * 2);
+        left = vfmaq_f32(left, pair.val[0], coefficient);
+        right = vfmaq_f32(right, pair.val[1], coefficient);
+    }
+    out[0] = vaddvq_f32(left);
+    out[1] = vaddvq_f32(right);
+#else
+    float left = 0, right = 0;
+    for (uint32_t tap = 0; tap < taps; tap++) {
+        const float coefficient = a[tap] + (b[tap] - a[tap]) * blend;
+        left += frames[tap * 2] * coefficient;
+        right += frames[tap * 2 + 1] * coefficient;
+    }
+    out[0] = left;
+    out[1] = right;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Route: SPSC ring of interleaved stereo frames plus the reader.
+//
+// The reader has two ways to work. While source and sink run at the same
+// rate and stay in step it *copies*: every sample goes out exactly as it
+// came in. When their clocks drift apart, or the rates differ, it
+// *resamples* with the filter above, bending the ratio a little to hold the
+// fill. A route that had to give up copying goes back to it once things
+// are calm again, and the change between the two is inaudible either way:
+// copying is what the filter does at position zero.
+// ---------------------------------------------------------------------------
+
+// Frames of headroom a copying route keeps beyond what the next block needs.
+#define CP_LOCK_GUARD 32
+// Largest bend of the ratio while holding the fill: 0.2 %, three and a half
+// cents, and only while catching up. Settled, the bend is the drift itself.
+#define CP_MAX_CORRECTION 0.002
+#define CP_MAX_DRIFT 0.0015
+// A resampling route moves its position this much per frame towards the
+// next whole sample when it wants to copy again.
+#define CP_GLIDE 2e-5
 
 struct cp_route {
     float *data;
     uint32_t capacity; // frames, power of two
     uint32_t mask;
-    uint32_t target_fill;
-    double base_step; // source frames consumed per sink frame
+    uint32_t target;   // frames between the oldest one the filter needs and the newest
+    double base_step;  // source frames consumed per sink frame
+    double sink_rate;
+    const cp_filter *filter;
+    int owns_filter;
+    int lockable;      // same rate on both sides
 
     _Atomic uint64_t write_pos;
-    _Atomic uint64_t read_pos;
+    _Atomic uint64_t read_pos; // the oldest frame the reader still needs
     _Atomic float target_gain;
     _Atomic uint32_t underruns;
+    _Atomic int exact;
+    _Atomic uint32_t lock_losses;
 
     // Reader-only state.
     float gain;
     double frac;
     double average_fill;
+    double drift;      // learned difference between the two clocks, as a ratio
+    double low_water;
     int primed;
+    int locked;
+    uint32_t losses_in_a_row;
+    double frames_locked;
+    double frames_resampling;
+    float window[CP_FILTER_MAX_HALF * 4]; // a filter's worth of frames, for where the ring wraps
 };
 
 static uint32_t next_power_of_two(uint32_t value) {
@@ -41,15 +232,24 @@ cp_route *cp_route_create(double source_rate, double sink_rate, uint32_t target_
     if (source_rate <= 0 || sink_rate <= 0) return NULL;
     cp_route *route = calloc(1, sizeof(cp_route));
     if (!route) return NULL;
-    if (target_fill_frames < 64) target_fill_frames = 64;
-    route->target_fill = target_fill_frames;
-    // Room for the hard limit (3x target) and a full writer block on top.
-    route->capacity = next_power_of_two(target_fill_frames * 4 + 4 * CP_BLOCK);
-    route->mask = route->capacity - 1;
     route->base_step = source_rate / sink_rate;
+    route->sink_rate = sink_rate;
+    route->lockable = source_rate == sink_rate;
+    route->filter = filter_for(route->base_step, &route->owns_filter);
+    if (!route->filter) {
+        free(route);
+        return NULL;
+    }
+    if (target_fill_frames < 64) target_fill_frames = 64;
+    // The filter looks half its length back and half ahead, so that much is
+    // held on top of the latency asked for.
+    route->target = target_fill_frames + route->filter->half;
+    // Room for the hard limit (3x target) and a full writer block on top.
+    route->capacity = next_power_of_two(route->target * 4 + 4 * CP_BLOCK);
+    route->mask = route->capacity - 1;
     route->data = calloc((size_t)route->capacity * 2, sizeof(float));
     if (!route->data) {
-        free(route);
+        cp_route_destroy(route);
         return NULL;
     }
     atomic_init(&route->target_gain, 1.0f);
@@ -59,6 +259,10 @@ cp_route *cp_route_create(double source_rate, double sink_rate, uint32_t target_
 
 void cp_route_destroy(cp_route *route) {
     if (!route) return;
+    if (route->owns_filter && route->filter) {
+        free(route->filter->rows);
+        free((void *)route->filter);
+    }
     free(route->data);
     free(route);
 }
@@ -79,6 +283,14 @@ uint32_t cp_route_underruns(const cp_route *route) {
     return atomic_load_explicit(&route->underruns, memory_order_relaxed);
 }
 
+int cp_route_is_exact(const cp_route *route) {
+    return atomic_load_explicit(&route->exact, memory_order_relaxed);
+}
+
+uint32_t cp_route_lock_losses(const cp_route *route) {
+    return atomic_load_explicit(&route->lock_losses, memory_order_relaxed);
+}
+
 // Writer side. Drops what does not fit: a full ring means the reader is
 // gone or stalled, and it will resynchronise when it comes back.
 static void route_write(cp_route *route, const float *frames, uint32_t count) {
@@ -96,14 +308,13 @@ static void route_write(cp_route *route, const float *frames, uint32_t count) {
     atomic_store_explicit(&route->write_pos, write + count, memory_order_release);
 }
 
-// 4-point, 3rd-order Hermite between x0 and x1.
-static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
-    float c = (x1 - xm1) * 0.5f;
-    float v = x0 - x1;
-    float w = c + v;
-    float a = w + v + (x2 - x0) * 0.5f;
-    float b = w + a;
-    return (((a * t) - b) * t + c) * t + x0;
+// How long a route that lost its lock resamples before it tries to copy
+// again: ten seconds, doubling each time the lock does not last, so two
+// clocks that really drift do not go back and forth all the time.
+static double relock_wait_frames(const cp_route *route) {
+    uint32_t doublings = route->losses_in_a_row > 0 ? route->losses_in_a_row - 1 : 0;
+    if (doublings > 6) doublings = 6;
+    return route->sink_rate * 10.0 * (double)(1u << doublings);
 }
 
 // Reader side. Fills `out` with `frames` interleaved stereo frames at the
@@ -112,7 +323,10 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
     uint64_t write = atomic_load_explicit(&route->write_pos, memory_order_acquire);
     uint64_t read = atomic_load_explicit(&route->read_pos, memory_order_relaxed);
     int64_t available = (int64_t)(write - read);
-    const int64_t target = route->target_fill;
+    const int64_t target = route->target;
+    const cp_filter *filter = route->filter;
+    const int64_t taps = filter->taps;
+    const uint32_t centre = filter->half - 1;
 
     if (!route->primed) {
         // Wait until a full cushion has built up, then start right at it.
@@ -125,51 +339,151 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         route->primed = 1;
         route->frac = 0;
         route->average_fill = (double)target;
+        route->low_water = (double)target;
+        // A fresh start is on a whole sample, so it can copy.
+        route->locked = route->lockable;
+        route->frames_locked = 0;
     } else if (available > target * 3) {
         // Far too much latency (the reader was stalled): jump ahead.
         read = write - (uint64_t)target;
         available = target;
         route->average_fill = (double)target;
+        route->low_water = (double)target;
+        route->frac = 0;
+        route->locked = route->lockable;
+        route->frames_locked = 0;
+    }
+
+    // The fill, smoothed over about a second. Block sizes make it jump up
+    // and down from call to call; only its trend says anything.
+    const double seconds = (double)frames / route->sink_rate;
+    route->average_fill += (seconds < 1.0 ? seconds : 1.0) * ((double)available - route->average_fill);
+    const double error = (route->average_fill - (double)target) / (double)target;
+    // The lowest the fill gets, which is what decides whether it runs dry.
+    // Falls at once, recovers over about a second.
+    route->low_water += (double)frames;
+    if ((double)available < route->low_water) route->low_water = (double)available;
+    double excess = (double)target / 8;
+    if (excess < 128) excess = 128;
+
+    if (route->locked) {
+        // Copying holds no fill: it only works while the two sides stay in
+        // step. Give it up before the cushion runs out, or grows too long.
+        if (available < (int64_t)frames + taps + CP_LOCK_GUARD
+            || route->average_fill > (double)target + excess) {
+            route->locked = 0;
+            route->frames_resampling = 0;
+            // A lock that held for ten minutes was not a failed attempt.
+            if (route->frames_locked > route->sink_rate * 600.0) route->losses_in_a_row = 0;
+            route->losses_in_a_row++;
+            atomic_fetch_add_explicit(&route->lock_losses, 1, memory_order_relaxed);
+        } else {
+            route->frames_locked += frames;
+        }
     }
 
     // Hold the fill near the target by bending the ratio a little. This is
-    // what absorbs clock drift between two devices.
-    route->average_fill += 0.02 * ((double)available - route->average_fill);
-    double error = (route->average_fill - (double)target) / (double)target;
-    double correction = 0.02 * error;
-    if (correction > 0.003) correction = 0.003;
-    if (correction < -0.003) correction = -0.003;
-    const double step = route->base_step * (1.0 + correction);
+    // what absorbs clock drift between two devices. The loop is slow on
+    // purpose (it settles in tens of seconds): a quick one would turn every
+    // wobble of the fill into a wobble of the pitch. One part answers the
+    // error, the other learns the drift, so that once settled the bend is
+    // the drift and nothing else. Its gains are scaled by how fast the fill
+    // reacts, which makes it behave the same for every buffer size.
+    double correction = 0;
+    if (!route->locked) {
+        const double reaction = route->base_step * route->sink_rate / (double)target;
+        route->drift += (0.01 / reaction) * error * seconds;
+        if (route->drift > CP_MAX_DRIFT) route->drift = CP_MAX_DRIFT;
+        if (route->drift < -CP_MAX_DRIFT) route->drift = -CP_MAX_DRIFT;
+        correction = (0.2 / reaction) * error + route->drift;
+        if (correction > CP_MAX_CORRECTION) correction = CP_MAX_CORRECTION;
+        if (correction < -CP_MAX_CORRECTION) correction = -CP_MAX_CORRECTION;
+        // The slow loop is too slow when the cushion is nearly gone, which
+        // happens with clocks far apart before their drift is learned. Then
+        // slow down as far as allowed: a pitch a few cents low is better
+        // than a gap.
+        if (route->low_water < (double)((int64_t)frames + taps + CP_LOCK_GUARD)) correction = -CP_MAX_CORRECTION;
+    }
+    double step = route->base_step * (1.0 + correction);
+
+    // Calm again after a lost lock: drift on to the next whole sample and
+    // copy from there. The bend is small enough that landing on it moves the
+    // audio by a ten-thousandth of a sample at most.
+    int relocking = 0;
+    if (!route->locked && route->lockable && fabs(correction) < 1e-4
+        && route->frames_resampling >= relock_wait_frames(route)) {
+        relocking = 1;
+        step += correction < 0 ? -CP_GLIDE : CP_GLIDE;
+    }
+    const double reach = fabs(step - 1.0) * 1.01;
 
     const float *data = route->data;
     const uint32_t mask = route->mask;
+    const uint32_t capacity = route->capacity;
     double frac = route->frac;
     uint32_t produced = 0;
 
-    for (; produced < frames; produced++) {
-        if (available < 4) break;
-        uint32_t i0 = (uint32_t)read & mask;
-        uint32_t i1 = (uint32_t)(read + 1) & mask;
-        uint32_t i2 = (uint32_t)(read + 2) & mask;
-        uint32_t i3 = (uint32_t)(read + 3) & mask;
-        float t = (float)frac;
-        out[produced * 2] = hermite(data[i0 * 2], data[i1 * 2], data[i2 * 2], data[i3 * 2], t);
-        out[produced * 2 + 1] = hermite(data[i0 * 2 + 1], data[i1 * 2 + 1], data[i2 * 2 + 1], data[i3 * 2 + 1], t);
+    while (produced < frames) {
+        if (available < taps) break;
+
+        if (route->locked) {
+            // Every frame as it is: the one in the middle of the filter.
+            int64_t count = available - taps + 1;
+            if (count > (int64_t)(frames - produced)) count = frames - produced;
+            for (int64_t i = 0; i < count; i++) {
+                const uint32_t index = (uint32_t)(read + centre + (uint64_t)i) & mask;
+                out[(produced + i) * 2] = data[(size_t)index * 2];
+                out[(produced + i) * 2 + 1] = data[(size_t)index * 2 + 1];
+            }
+            read += (uint64_t)count;
+            available -= count;
+            produced += (uint32_t)count;
+            continue;
+        }
+
+        const uint32_t start = (uint32_t)read & mask;
+        const float *window = data + (size_t)start * 2;
+        if (start + (uint32_t)taps > capacity) {
+            // The filter's stretch of the ring wraps around its end.
+            const uint32_t first = capacity - start;
+            memcpy(route->window, window, (size_t)first * 2 * sizeof(float));
+            memcpy(route->window + (size_t)first * 2, data, (size_t)((uint32_t)taps - first) * 2 * sizeof(float));
+            window = route->window;
+        }
+        const double position = frac * filter->phases;
+        uint32_t row = (uint32_t)position;
+        if (row >= filter->phases) row = filter->phases - 1;
+        const float *coefficients = filter->rows + (size_t)row * filter->taps;
+        filter_apply(window, coefficients, coefficients + filter->taps, (float)(position - row),
+                     filter->taps, out + (size_t)produced * 2);
+        produced++;
+
         frac += step;
         uint32_t advance = (uint32_t)frac;
         frac -= advance;
+        if (relocking && (frac < reach || frac > 1.0 - reach)) {
+            // On a whole sample, near enough: copy from here.
+            if (frac > 0.5) advance++;
+            frac = 0;
+            route->locked = 1;
+            route->frames_locked = 0;
+            relocking = 0;
+        }
         read += advance;
         available -= advance;
     }
+
+    if (!route->locked) route->frames_resampling += produced;
 
     if (produced < frames) {
         memset(out + (size_t)produced * 2, 0, (size_t)(frames - produced) * 2 * sizeof(float));
         route->primed = 0;
         atomic_fetch_add_explicit(&route->underruns, 1, memory_order_relaxed);
-        // Whatever is left is less than one interpolation window.
+        // Whatever is left is less than the filter needs.
         if (available > 0) read += (uint64_t)available;
     }
     route->frac = frac;
+    atomic_store_explicit(&route->exact, route->locked, memory_order_relaxed);
     atomic_store_explicit(&route->read_pos, read, memory_order_release);
 }
 

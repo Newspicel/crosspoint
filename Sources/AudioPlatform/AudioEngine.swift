@@ -174,11 +174,13 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             for capture in taps.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
                 let purpose = capture.tap?.muted == true ? "managed (its own output is silenced)" : "meter only"
                 lines.append("  \(capture.id.rawValue): \(purpose), \(capture.routes.count) route(s)")
+                lines += capture.routeReport.map { "    " + $0 }
             }
             let inputs = captures.values.filter { $0.tap == nil }
             lines.append("recording \(inputs.count) microphone(s):")
             for capture in inputs.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
                 lines.append("  \(capture.id.rawValue): \(capture.routes.count) route(s)")
+                lines += capture.routeReport.map { "    " + $0 }
             }
             lines.append("playing into \(sinks.count) output(s), holding \(locks.count) switched-off device(s)")
             lines.append("apps in the matrix: " + (currentApps.isEmpty ? "none"

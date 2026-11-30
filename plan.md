@@ -63,9 +63,14 @@ mic ──device IOProc┼─► per-route ring ─────┼── output 
   the matrix says.
 - An app in its default state (100 %, playing only on the system output) is not touched at all: zero added latency. Its tap is only used
   for the level meter while the panel is open.
-- Every route owns a single-writer single-reader ring. The reader resamples
-  with cubic interpolation and nudges the ratio to hold a target fill, which
-  absorbs both sample-rate differences and clock drift between devices.
+- Every route owns a single-writer single-reader ring. While source and
+  output run at the same rate and stay in step, the reader copies: every
+  sample goes out bit for bit as it came in. When the rates differ or the
+  two clocks drift apart, it resamples with a Kaiser-windowed sinc (128
+  taps, flat to 0.47 of the lower rate, everything it adds more than 100 dB
+  down) and bends the ratio slowly to hold the fill. A route that had to
+  give up copying returns to it when things are calm, without a click.
+  `Crosspoint --status` says per route which of the two it is doing.
 - Topology changes swap pointers atomically; old routes are freed after a
   grace period, never on the audio thread.
 

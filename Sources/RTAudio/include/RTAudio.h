@@ -54,6 +54,12 @@ void cp_route_set_gain(cp_route *route, float gain);
 uint32_t cp_route_fill(const cp_route *route);
 // Number of times the reader ran dry since creation.
 uint32_t cp_route_underruns(const cp_route *route);
+// 1 while the route hands every sample on unchanged, which it does as long
+// as source and sink run at the same rate and stay in step. 0 while it
+// resamples: for a rate conversion, or to follow two clocks drifting apart.
+int cp_route_is_exact(const cp_route *route);
+// How often the route had to stop copying because the clocks drifted.
+uint32_t cp_route_lock_losses(const cp_route *route);
 
 // ---- Source --------------------------------------------------------------
 

@@ -303,6 +303,25 @@ final class CaptureUnit {
         routes[sink.key] = Route(route: route, sink: sink)
     }
 
+    /// How each route is carried right now, for the status report.
+    var routeReport: [String] {
+        routes.sorted { $0.key < $1.key }.map { key, entry in
+            let losses = cp_route_lock_losses(entry.route)
+            let underruns = cp_route_underruns(entry.route)
+            var line = "to \(key): "
+            if sampleRate != entry.sink.sampleRate {
+                line += "resampled, \(Int(sampleRate)) to \(Int(entry.sink.sampleRate)) Hz"
+            } else if cp_route_is_exact(entry.route) == 1 {
+                line += "every sample unchanged at \(Int(sampleRate)) Hz"
+            } else {
+                line += "resampled at \(Int(sampleRate)) Hz to follow the other clock"
+            }
+            if losses > 0 { line += ", clocks drifted apart \(losses)x" }
+            if underruns > 0 { line += ", ran dry \(underruns)x" }
+            return line
+        }
+    }
+
     func disconnect(_ sinkKey: String) {
         guard let entry = routes.removeValue(forKey: sinkKey) else { return }
         cp_source_detach(source, entry.route)
