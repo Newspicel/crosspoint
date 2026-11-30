@@ -166,8 +166,10 @@ enum Snapshot {
             RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         }
         CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        let holds = controller.survivesAWrongContentSize()
         controller.hide()
         return (["\(switches) switches, \(resizes) panel resizes, \(wrongFrames) screen updates with the wrong panel size",
+                 "content given a wrong size: the glass \(holds ? "keeps the window's size" : "FOLLOWS IT")",
                  "time to draw settings: " + (drawTimes[.settings] ?? []).joined(separator: ", "),
                  "time to draw the matrix: " + (drawTimes[.matrix] ?? []).joined(separator: ", ")]
             + log.prefix(12)).joined(separator: "\n")

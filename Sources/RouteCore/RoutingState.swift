@@ -24,9 +24,9 @@ public struct SourceSettings: Codable, Equatable, Sendable {
     /// Destination and crosspoint gain. `nil` means the user never touched
     /// this row and it follows the default for its kind.
     public var routes: [EndpointID: Double]?
-    /// Remembered so an offline source can still be shown by name.
+    /// Remembered so an app that is not running can still be shown by
+    /// name. Devices are remembered in `RoutingState.deviceNames`.
     public var lastKnownName: String?
-    public var hidden = false
 
     public init() {}
 
@@ -39,11 +39,10 @@ public struct SourceSettings: Codable, Equatable, Sendable {
         channelMode = try values.decodeIfPresent(ChannelMode.self, forKey: .channelMode) ?? .stereo
         routes = try values.decodeIfPresent([EndpointID: Double].self, forKey: .routes)
         lastKnownName = try values.decodeIfPresent(String.self, forKey: .lastKnownName)
-        hidden = try values.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
     }
 
     var isDefault: Bool {
-        volume == 1 && !muted && channelMode == .stereo && routes == nil && !hidden
+        volume == 1 && !muted && channelMode == .stereo && routes == nil
     }
 }
 
@@ -51,7 +50,6 @@ public struct DestinationSettings: Codable, Equatable, Sendable {
     public var volume: Double = 1
     public var muted = false
     public var lastKnownName: String?
-    public var hidden = false
 
     public init() {}
 
@@ -60,7 +58,6 @@ public struct DestinationSettings: Codable, Equatable, Sendable {
         volume = try values.decodeIfPresent(Double.self, forKey: .volume) ?? 1
         muted = try values.decodeIfPresent(Bool.self, forKey: .muted) ?? false
         lastKnownName = try values.decodeIfPresent(String.self, forKey: .lastKnownName)
-        hidden = try values.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
     }
 }
 
@@ -101,6 +98,9 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// become listeners too. It is not part of the microphone priority list;
     /// this switch is the only way it becomes the system input.
     public var virtualMicIsSystemInput = false
+    /// Names of devices by UID, as last seen, so a device on a priority
+    /// list is still shown by name while it is unplugged.
+    public var deviceNames: [String: String] = [:]
 
     public init() {}
 
@@ -118,6 +118,7 @@ public struct RoutingState: Codable, Equatable, Sendable {
         knownListeners = try values.decodeIfPresent(Set<String>.self, forKey: .knownListeners) ?? []
         levelMeters = try values.decodeIfPresent(Bool.self, forKey: .levelMeters) ?? false
         virtualMicIsSystemInput = try values.decodeIfPresent(Bool.self, forKey: .virtualMicIsSystemInput) ?? false
+        deviceNames = try values.decodeIfPresent([String: String].self, forKey: .deviceNames) ?? [:]
     }
 
     public func isEnabled(_ uid: String, input: Bool) -> Bool {
@@ -200,6 +201,33 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// Puts a source back to its untouched state.
     public mutating func resetSource(_ source: EndpointID) {
         sources[source] = nil
+    }
+
+    /// The same for a row of the matrix, which can be stored under more
+    /// than one endpoint.
+    public mutating func resetSources(_ endpoints: [EndpointID]) {
+        for id in endpoints { resetSource(id) }
+    }
+
+    /// The name a device had when it was last connected. Documents from
+    /// before `deviceNames` kept it with the device's settings; those are
+    /// still read, and nothing new is written there.
+    public func deviceName(_ uid: String) -> String? {
+        deviceNames[uid]
+            ?? destinations[.device(uid)]?.lastKnownName
+            ?? sources[.device(uid)]?.lastKnownName
+    }
+
+    /// Notes the names of connected devices. Returns `true` if anything
+    /// changed.
+    @discardableResult
+    public mutating func rememberDeviceNames(_ devices: [DeviceInfo]) -> Bool {
+        var changed = false
+        for device in devices where !device.isCrosspointBus && deviceNames[device.uid] != device.name {
+            deviceNames[device.uid] = device.name
+            changed = true
+        }
+        return changed
     }
 
     /// Appends devices seen for the first time to the end of the priority

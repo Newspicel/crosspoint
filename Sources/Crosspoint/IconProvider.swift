@@ -43,12 +43,13 @@ final class FaviconStore {
     @ObservationIgnored private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 20
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration)
     }()
 
-    private static let maximumBytes = 512 * 1024
+    private nonisolated static let maximumBytes = 512 * 1024
 
     /// The icon if it is already here; otherwise starts loading it and
     /// returns `nil`. The view redraws when it arrives.
@@ -63,15 +64,36 @@ final class FaviconStore {
             if let data = try? Data(contentsOf: url) { store(data, for: address) }
         case "https", "http":
             Task { [session] in
-                guard let (data, response) = try? await session.data(from: url),
-                      (response as? HTTPURLResponse)?.statusCode == 200
-                else { return }
+                guard let data = await Self.download(url, with: session) else { return }
                 self.store(data, for: address)
             }
         default:
             break
         }
         return images[address]
+    }
+
+    /// Reads the response only as far as an icon can be long. The address
+    /// comes from a web page, which could just as well name a file of any
+    /// size; that must not end up in memory before it is turned down.
+    private nonisolated static func download(_ url: URL, with session: URLSession) async -> Data? {
+        guard let (bytes, response) = try? await session.bytes(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= Int64(maximumBytes)
+        else { return nil }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                guard data.count < maximumBytes else {
+                    bytes.task.cancel()
+                    return nil
+                }
+                data.append(byte)
+            }
+        } catch {
+            return nil
+        }
+        return data
     }
 
     private func store(_ data: Data, for address: String) {

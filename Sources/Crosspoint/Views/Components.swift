@@ -64,7 +64,9 @@ struct VolumeSlider: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let travel = width - knob
+            // Never zero or less, however narrow the slider is laid out:
+            // the drag divides by it.
+            let travel = max(width - knob, 1)
             let fraction = min(max(value / maximum, 0), 1)
             let knobX = travel * fraction
 
@@ -305,8 +307,6 @@ struct CrosspointCell: View {
                     .frame(width: Layout.pin * discScale(gain), height: Layout.pin * discScale(gain))
             }
         }
-        // Cover the wire that runs through the centre.
-        .background(Circle().fill(.background).frame(width: Layout.pin, height: Layout.pin).opacity(dormant ? 0 : 0))
     }
 
     private func discScale(_ gain: Double) -> CGFloat {

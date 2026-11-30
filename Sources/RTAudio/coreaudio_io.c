@@ -29,12 +29,14 @@ void cp_io_destroy(cp_io *io) {
     free(io);
 }
 
+// The stores here, the cycle counter and the loads in the proc are
+// sequentially consistent for the reason given at `route_slot` in engine.c.
 void cp_io_set_source(cp_io *io, cp_source *source) {
-    atomic_store_explicit(&io->source, source, memory_order_release);
+    atomic_store_explicit(&io->source, source, memory_order_seq_cst);
 }
 
 void cp_io_set_sink(cp_io *io, cp_sink *sink) {
-    atomic_store_explicit(&io->sink, sink, memory_order_release);
+    atomic_store_explicit(&io->sink, sink, memory_order_seq_cst);
 }
 
 void cp_io_set_input_channels(cp_io *io, uint32_t left, uint32_t right) {
@@ -52,10 +54,10 @@ uint64_t cp_io_cycles(const cp_io *io) {
 }
 
 void cp_io_wait_cycle(const cp_io *io) {
-    uint64_t seen = atomic_load_explicit(&io->cycle, memory_order_acquire);
+    uint64_t seen = atomic_load_explicit(&io->cycle, memory_order_seq_cst);
     if ((seen & 1) == 0) return;
     for (int i = 0; i < 1000; i++) {
-        if (atomic_load_explicit(&io->cycle, memory_order_acquire) != seen) return;
+        if (atomic_load_explicit(&io->cycle, memory_order_seq_cst) != seen) return;
         usleep(1000);
     }
 }
@@ -88,7 +90,7 @@ OSStatus cp_io_proc(AudioObjectID device, const AudioTimeStamp *_Nonnull now,
     (void)device; (void)now; (void)input_time; (void)output_time;
     cp_io *io = client;
     if (!io) return 0;
-    atomic_fetch_add_explicit(&io->cycle, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&io->cycle, 1, memory_order_seq_cst);
 
     if (output) {
         for (uint32_t i = 0; i < output->mNumberBuffers; i++) {
@@ -98,7 +100,7 @@ OSStatus cp_io_proc(AudioObjectID device, const AudioTimeStamp *_Nonnull now,
         }
     }
 
-    cp_source *source = atomic_load_explicit(&io->source, memory_order_acquire);
+    cp_source *source = atomic_load_explicit(&io->source, memory_order_seq_cst);
     if (source && input && input->mNumberBuffers > 0) {
         size_t left_stride = 0, right_stride = 0;
         uint32_t left_frames = 0, right_frames = 0;
@@ -115,7 +117,7 @@ OSStatus cp_io_proc(AudioObjectID device, const AudioTimeStamp *_Nonnull now,
         }
     }
 
-    cp_sink *sink = atomic_load_explicit(&io->sink, memory_order_acquire);
+    cp_sink *sink = atomic_load_explicit(&io->sink, memory_order_seq_cst);
     if (sink && output && output->mNumberBuffers > 0) {
         size_t left_stride = 0, right_stride = 0;
         uint32_t left_frames = 0, right_frames = 0;
@@ -127,7 +129,7 @@ OSStatus cp_io_proc(AudioObjectID device, const AudioTimeStamp *_Nonnull now,
         }
     }
 
-    atomic_fetch_add_explicit(&io->cycle, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&io->cycle, 1, memory_order_seq_cst);
     return 0;
 }
 

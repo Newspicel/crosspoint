@@ -1,5 +1,8 @@
 import AppKit
+import os
 import SwiftUI
+
+private let panelLog = Logger(subsystem: "app.crosspoint", category: "panel")
 
 /// The floating panel. Borderless and non-activating, so opening it does
 /// not take focus away from the app the user is working in.
@@ -63,9 +66,40 @@ final class PanelContainerView: NSView {
 
     // The panel is resized by setting the window frame, which does not run a
     // layout pass by itself, so the glass is placed on every size change.
+    //
+    // This view is the window's content and always has the window's size.
+    // A page switch has been seen to leave it with the change in size
+    // applied a second time (narrower and taller than the window again by
+    // the difference between the two pages), with the glass and everything
+    // in it laid out for that. Whatever asks for another size is overruled.
     override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
+        var size = newSize
+        if let wanted = sizeOfWindow, wanted != newSize {
+            panelLog.error("Panel content was given \(newSize.width, privacy: .public)x\(newSize.height, privacy: .public), window is \(wanted.width, privacy: .public)x\(wanted.height, privacy: .public)")
+            size = wanted
+        }
+        super.setFrameSize(size)
         arrange()
+    }
+
+    /// The size this view has to have, while it is a window's content.
+    private var sizeOfWindow: NSSize? {
+        guard let window, window.contentView === self else { return nil }
+        return window.contentRect(forFrameRect: window.frame).size
+    }
+
+    /// Puts the view and the glass back to the window's size if anything
+    /// moved them. Returns `true` if it had to.
+    @discardableResult
+    func matchWindow() -> Bool {
+        guard let wanted = sizeOfWindow else { return false }
+        let moved = frame != NSRect(origin: .zero, size: wanted) || glass.frame != glassFrame
+        if frame != NSRect(origin: .zero, size: wanted) {
+            panelLog.error("Panel content was at \(self.frame.debugDescription, privacy: .public), window is \(wanted.width, privacy: .public)x\(wanted.height, privacy: .public)")
+            frame = NSRect(origin: .zero, size: wanted)
+        }
+        if glass.frame != glassFrame { arrange() }
+        return moved
     }
 
     override func layout() {
@@ -123,10 +157,20 @@ final class StatusItemController: NSObject {
     private let openSetup: () -> Void
     let navigation = PanelNavigation()
 
-    /// Size of the glass right now, for the switch measurement.
+    /// For the switch measurement: gives the panel's content the size it
+    /// would have if a change in size were applied twice, and says whether
+    /// the glass came out of it at its proper size.
+    func survivesAWrongContentSize() -> Bool {
+        guard let container = panel.contentView as? PanelContainerView else { return false }
+        let proper = container.glass.frame
+        container.setFrameSize(NSSize(width: container.frame.width - 147, height: container.frame.height + 340))
+        return container.glass.frame == proper && container.frame.size == panel.frame.size
+    }
+
+    /// Size of the glass right now, for the switch measurement: of the view
+    /// itself, not what the window's size says it should be.
     var glassSize: CGSize {
-        CGSize(width: panel.frame.width - 2 * PanelContainerView.margin,
-               height: panel.frame.height - 2 * PanelContainerView.margin)
+        (panel.contentView as? PanelContainerView)?.glass.frame.size ?? .zero
     }
 
     init(model: AppModel, openSetup: @escaping () -> Void) {
@@ -201,7 +245,15 @@ final class StatusItemController: NSObject {
         return image
     }
 
-    var isVisible: Bool { panel.isVisible }
+    /// Fading out counts as hidden: a click in that moment opens the panel
+    /// again instead of being swallowed.
+    var isVisible: Bool { panel.isVisible && !isHiding }
+    private var isHiding: Bool { hiding != nil }
+    /// Which fade-out is running, if one is. Each gets a number, so the end
+    /// of one that was overtaken (opened again, then closed again) does not
+    /// cut the later one short.
+    private var hiding: Int?
+    private var fades = 0
 
     @objc private func statusItemClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
@@ -243,7 +295,11 @@ final class StatusItemController: NSObject {
             return
         }
         showAttempts = 0
-        guard !panel.isVisible else { return }
+        // Opening during the fade-out takes over; the fade's end must then
+        // leave the panel alone.
+        let interrupted = isHiding
+        hiding = nil
+        guard !panel.isVisible || interrupted else { return }
         model.panelVisibilityChanged(true)
         anchor = currentAnchor()
         layoutPanel()
@@ -270,7 +326,10 @@ final class StatusItemController: NSObject {
     }
 
     func hide() {
-        guard panel.isVisible else { return }
+        guard panel.isVisible, !isHiding else { return }
+        fades += 1
+        let fade = fades
+        hiding = fade
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
@@ -281,8 +340,10 @@ final class StatusItemController: NSObject {
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
-                self?.panel.orderOut(nil)
-                self?.model.panelVisibilityChanged(false)
+                guard let self, self.hiding == fade else { return }
+                self.hiding = nil
+                self.panel.orderOut(nil)
+                self.model.panelVisibilityChanged(false)
             }
         })
     }
@@ -341,6 +402,8 @@ final class StatusItemController: NSObject {
         if frame != panel.frame {
             panel.setFrame(frame, display: true)
         }
+        // The window is right; make sure what is in it agrees.
+        (panel.contentView as? PanelContainerView)?.matchWindow()
     }
 }
 

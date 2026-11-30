@@ -813,7 +813,8 @@ struct DestinationControls: View {
                     .foregroundStyle(.secondary)
             }
             if column.isOnline, model.isBluetooth(column), let uid = column.deviceUID {
-                HeadphoneControls(deviceUID: uid, sample: model.sampleHeadphones)
+                HeadphoneControls(deviceUID: uid, battery: model.battery(ofDeviceUID: uid),
+                                  isSample: model.sampleHeadphones != nil)
             }
             if let bundleID = column.id.listenerKey, MicrophoneMode.isAvailable {
                 Divider()
@@ -846,30 +847,24 @@ struct DestinationControls: View {
 /// Listening mode and battery of AirPods and similar headphones.
 private struct HeadphoneControls: View {
     var deviceUID: String
-    /// Fixed content for snapshots, where there are no real headphones.
-    var sample: HeadphoneStatus?
+    /// As the model last read it: the same numbers the corner shows.
+    var battery: HeadphoneStatus?
+    /// A snapshot, where there are no real headphones: the listening modes
+    /// are fixed content and nothing is read or set.
+    var isSample = false
 
-    @State private var status: HeadphoneStatus?
     @State private var noise: Headphones.NoiseControl?
-    @State private var permission = Headphones.permission
 
     var body: some View {
-        let shown = sample != nil ? Headphones.NoiseControl(
+        let shown = isSample ? Headphones.NoiseControl(
             mode: .noiseCancellation, available: [.off, .transparency, .adaptive, .noiseCancellation],
             canChange: true) : noise
 
         VStack(alignment: .leading, spacing: 8) {
-            if let status = sample ?? status, let battery = batteryText(status) {
-                Label(battery, systemImage: "battery.75percent")
+            if let battery, let text = batteryText(battery) {
+                Label(text, systemImage: "battery.75percent")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-            } else if permission == .notDetermined {
-                Button("Show battery") {
-                    status = Headphones.status(forDeviceUID: deviceUID)   // makes macOS ask
-                    permission = Headphones.permission
-                }
-                .controlSize(.small)
-                .help("macOS asks once for Bluetooth access, which is how the battery level is read.")
             }
 
             if let shown, shown.available.count > 1 {
@@ -886,25 +881,18 @@ private struct HeadphoneControls: View {
             }
         }
         .task {
-            guard sample == nil else { return }
+            guard !isSample else { return }
             // The mode can change on the stems or in Control Center, so keep
-            // looking while this is open. Battery is only read when that
-            // will not put a permission prompt on screen unasked.
-            var tick = 0
+            // looking while this is open.
             while !Task.isCancelled {
                 noise = Headphones.noiseControl(forDeviceUID: deviceUID)
-                if tick % 10 == 0 {
-                    permission = Headphones.permission
-                    if permission == .authorized { status = Headphones.status(forDeviceUID: deviceUID) }
-                }
-                tick += 1
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }
 
     private func choose(_ mode: ListeningMode) {
-        guard sample == nil else { return }
+        guard !isSample else { return }
         Headphones.setListeningMode(mode, forDeviceUID: deviceUID)
         // No optimistic checkmark: the next read shows what the headphones did.
     }

@@ -20,6 +20,12 @@
 
   /** Last gain received from the background, null until the first answer. */
   let gain = null;
+  /** True once the extension that put this copy here was reloaded or removed. */
+  let orphaned = false;
+  // Only the top frame of a synced site has a player to report; page.js and
+  // the background apply the same rule. Checked here as well, so that no
+  // other page can start the extension's worker by sending reports.
+  const reportsPlayer = window === window.top && /(^|\.)youtube\.com$/.test(location.hostname);
 
   function publish() {
     if (gain === null) return;
@@ -33,14 +39,28 @@
     publish();
   }
 
+  /**
+   * The extension was reloaded or removed: this copy can no longer reach it,
+   * and a new copy has taken over or will. Stop listening, so the old gain
+   * is not handed out again and nothing is tried on every event.
+   */
+  function retire() {
+    if (orphaned) return;
+    orphaned = true;
+    document.removeEventListener(READY_EVENT, publish, true);
+    document.removeEventListener(SYNC_REPORT, passOnReport, true);
+    window.removeEventListener('pageshow', askAfterRestore);
+  }
+
   function ask() {
+    if (orphaned) return;
     try {
       chrome.runtime.sendMessage({ type: GET_GAIN_MESSAGE }).then(
         (response) => accept(response && response.gain),
         () => {}, // Background not reachable: stay at the current gain.
       );
     } catch (error) {
-      // The extension was reloaded or removed; this copy of the script is orphaned.
+      retire();
     }
   }
 
@@ -56,11 +76,11 @@
       }
     });
   } catch (error) {
-    // Orphaned, see above.
+    retire();
   }
 
   // The page's own player reports its volume; pass it on to the extension.
-  document.addEventListener(SYNC_REPORT, (event) => {
+  function passOnReport(event) {
     let report;
     try {
       report = JSON.parse(event.detail);
@@ -76,14 +96,16 @@
         playing: report.playing === true,
       }).catch(() => {});
     } catch (error) {
-      // Orphaned.
+      retire();
     }
-  }, true);
+  }
+  if (reportsPlayer) document.addEventListener(SYNC_REPORT, passOnReport, true);
 
   // A page restored from the back/forward cache missed every change meanwhile.
-  window.addEventListener('pageshow', (event) => {
+  function askAfterRestore(event) {
     if (event.persisted) ask();
-  });
+  }
+  window.addEventListener('pageshow', askAfterRestore);
 
   ask();
   // Tell page.js this side is listening, so a synced player reports now.

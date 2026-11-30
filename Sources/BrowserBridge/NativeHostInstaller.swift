@@ -64,9 +64,10 @@ public enum NativeHostInstaller {
                     isInstalled: applicationIsInstalled)
     }
 
-    /// Removes our manifest from every detected browser.
+    /// Removes our manifest from every browser profile that has it,
+    /// including those of browsers that were deleted since.
     public static func uninstall() throws {
-        try uninstall(applicationSupport: applicationSupportDirectory, isInstalled: applicationIsInstalled)
+        try uninstall(applicationSupport: applicationSupportDirectory)
     }
 
     // MARK: Internals (the root directory is a parameter so tests stay out of real profiles)
@@ -149,15 +150,21 @@ public enum NativeHostInstaller {
         return detectedBrowsers(applicationSupport: applicationSupport, isInstalled: isInstalled)
     }
 
-    static func uninstall(applicationSupport: URL, isInstalled: (String) -> Bool = { _ in true }) throws {
+    static func uninstall(applicationSupport: URL) throws {
         var failures: [InstallError.Failure] = []
-        for browser in detectedBrowsers(applicationSupport: applicationSupport, isInstalled: isInstalled) {
-            let manifest = browser.manifestDirectory.appendingPathComponent(manifestFileName)
+        // Every known profile, not only those of browsers that are still
+        // installed: a manifest left in the profile of a deleted browser
+        // would point at this app for good.
+        for entry in knownBrowsers {
+            let manifest = applicationSupport
+                .appendingPathComponent(entry.profileRoot, isDirectory: true)
+                .appendingPathComponent("NativeMessagingHosts", isDirectory: true)
+                .appendingPathComponent(manifestFileName)
             guard FileManager.default.fileExists(atPath: manifest.path) else { continue }
             do {
                 try FileManager.default.removeItem(at: manifest)
             } catch {
-                failures.append(.init(browser: browser.name, reason: error.localizedDescription))
+                failures.append(.init(browser: entry.name, reason: error.localizedDescription))
             }
         }
         guard failures.isEmpty else { throw InstallError.failed(failures) }
@@ -178,12 +185,17 @@ public enum NativeHostInstaller {
         )
     }
 
-    /// True if the file is our manifest and its `path` is an existing executable.
+    /// True if the file is our manifest, lets our extension in, and its
+    /// `path` is an existing executable: everything the browser needs to
+    /// start the host.
     static func manifestIsValid(at url: URL) -> Bool {
         guard let data = try? Data(contentsOf: url),
               let object = try? JSONSerialization.jsonObject(with: data),
               let manifest = object as? [String: Any],
               manifest["name"] as? String == hostName,
+              manifest["type"] as? String == "stdio",
+              let origins = manifest["allowed_origins"] as? [String],
+              origins.contains("chrome-extension://\(extensionID)/"),
               let path = manifest["path"] as? String,
               path.hasPrefix("/")
         else { return false }

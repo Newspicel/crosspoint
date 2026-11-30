@@ -301,6 +301,44 @@ final class HostEndToEndTests: XCTestCase {
         XCTAssertNil(host.receive(type: "setTabVolume", timeout: 2))
     }
 
+    func testTheRestOfAnOversizedLineIsNotTakenForAMessage() async throws {
+        // A raw socket server standing in for a misbehaving app.
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = try XCTUnwrap(UnixSocket.address(path: socketURL.path))
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 1), 0)
+
+        let host = try launchHost()
+        guard waitReadable(listener, timeout: 5) else { return XCTFail("the host did not connect") }
+        let peer = accept(listener, nil, nil)
+        XCTAssertGreaterThanOrEqual(peer, 0)
+        defer { close(peer) }
+
+        func send(_ bytes: [UInt8]) {
+            var sent = 0
+            while sent < bytes.count {
+                let count = bytes[sent...].withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+                guard count > 0 else { return XCTFail("write failed: \(errno)") }
+                sent += count
+            }
+        }
+        // More than the host passes on as one message, and no line end yet.
+        send([UInt8](repeating: UInt8(ascii: "x"), count: 1024 * 1024 + 4096))
+        try await Task.sleep(nanoseconds: 400_000_000)   // the host has read it and given up on it
+        // The same line goes on, and happens to end in something that reads like a message.
+        send(Array(#"{"type":"setTabVolume","tabId":1,"volume":0.25}"#.utf8) + [0x0A])
+        send(Array(#"{"type":"setTabMuted","tabId":2,"muted":false}"#.utf8) + [0x0A])
+
+        let first = try XCTUnwrap(host.receive())
+        XCTAssertEqual(first["type"] as? String, "setTabMuted")
+    }
+
     func testInvalidLinesFromTheAppNeverReachTheBrowser() async throws {
         // A raw socket server standing in for a misbehaving app.
         let listener = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -315,7 +353,8 @@ final class HostEndToEndTests: XCTestCase {
         XCTAssertEqual(listen(listener, 1), 0)
 
         let host = try launchHost()
-        XCTAssertTrue(waitReadable(listener, timeout: 5))
+        // Without a connection `accept` would wait for ever, and the test with it.
+        guard waitReadable(listener, timeout: 5) else { return XCTFail("the host did not connect") }
         let peer = accept(listener, nil, nil)
         XCTAssertGreaterThanOrEqual(peer, 0)
         defer { close(peer) }

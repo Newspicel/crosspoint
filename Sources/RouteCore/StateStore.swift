@@ -11,17 +11,28 @@ public final class StateStore: @unchecked Sendable {
         self.url = url
     }
 
+    /// Where a document that could not be read is put before a new one
+    /// takes its place.
+    public var unreadableURL: URL {
+        url.deletingPathExtension().appendingPathExtension("unreadable.json")
+    }
+
     public func load() -> RoutingState {
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(RoutingState.self, from: data)
-        else { return RoutingState() }
-        return state
+        guard let data = try? Data(contentsOf: url) else { return RoutingState() }
+        if let state = try? JSONDecoder().decode(RoutingState.self, from: data) { return state }
+        // The next save replaces the file. Keep what was there, so routes
+        // set up by hand are not gone for good over one damaged byte.
+        try? data.write(to: unreadableURL, options: .atomic)
+        return RoutingState()
     }
 
     public func save(_ state: RoutingState, after delay: TimeInterval = 0.4) {
         queue.async { [self] in
             pending?.cancel()
-            let work = DispatchWorkItem { [url] in
+            let work = DispatchWorkItem { [self] in
+                // Written: nothing is left for `flush` to do. A newer save
+                // would have cancelled this one before it ran.
+                pending = nil
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 guard let data = try? encoder.encode(state) else { return }
@@ -39,7 +50,7 @@ public final class StateStore: @unchecked Sendable {
         queue.sync {
             if let pending, !pending.isCancelled {
                 pending.perform()
-                pending.cancel()
+                pending.cancel()   // the timer still holds it
             }
             pending = nil
         }

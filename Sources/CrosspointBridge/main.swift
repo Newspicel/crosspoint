@@ -20,8 +20,10 @@ import Foundation
 let protocolVersion = 1
 /// Chrome accepts at most 1 MB per message from a native host.
 let maxMessageToBrowser = 1024 * 1024
-/// Far above anything the extension sends. A larger length means the stream is broken.
-let maxMessageFromBrowser = 32 * 1024 * 1024
+/// Far above anything the extension sends. A larger length means the stream is broken. The same
+/// as the longest line the app accepts (`BrowserBridgeServer.maxLineLength`): passing on more
+/// would only make the app drop the connection.
+let maxMessageFromBrowser = 4 * 1024 * 1024
 
 func log(_ message: String) {
     let line = Array("CrosspointBridge: \(message)\n".utf8)
@@ -150,8 +152,10 @@ func connectToApp() -> Int32 {
 /// The host is a child of the browser's main process.
 func bundleIdentifier(ofProcess pid: Int32) -> String? {
     var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-    var url = URL(fileURLWithPath: String(cString: buffer))
+    let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+    guard length > 0 else { return nil }
+    let path = String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    var url = URL(fileURLWithPath: path)
     while url.path != "/" && !url.path.isEmpty {
         if url.pathExtension == "app" {
             return Bundle(url: url)?.bundleIdentifier
@@ -182,12 +186,23 @@ func helloLine() -> [UInt8] {
 func relayAppToBrowser(socket fd: Int32) -> Never {
     var pending: [UInt8] = []
     var scanned = 0
+    // Inside a line that was too long to deliver: the rest of it, up to its
+    // line end, is dropped too. Read on its own it could pass for a message.
+    var discarding = false
     var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
         let received = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         if received < 0, errno == EINTR { continue }
         guard received > 0 else { quit(0) } // The app closed the socket.
         pending.append(contentsOf: chunk[0..<received])
+        if discarding {
+            guard let newline = pending.firstIndex(of: 0x0A) else {
+                pending.removeAll(keepingCapacity: true)
+                continue
+            }
+            pending.removeFirst(newline + 1)
+            discarding = false
+        }
 
         var start = 0
         while let newline = pending[scanned...].firstIndex(of: 0x0A) {
@@ -199,9 +214,11 @@ func relayAppToBrowser(socket fd: Int32) -> Never {
         if start > 0 { pending.removeFirst(start) }
         scanned = pending.count
         if pending.count > maxMessageToBrowser {
-            // A line this long can never be delivered. Skip what we have of it.
+            // A line this long can never be delivered. Skip what we have
+            // of it, and what is still to come.
             pending.removeAll()
             scanned = 0
+            discarding = true
         }
     }
 }

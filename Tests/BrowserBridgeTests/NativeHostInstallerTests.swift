@@ -200,11 +200,17 @@ final class NativeHostInstallerTests: XCTestCase {
         try FileManager.default.removeItem(at: host)
         XCTAssertEqual(NativeHostInstaller.detectedBrowsers(applicationSupport: support).map(\.isInstalled), [false])
 
-        for broken in ["", "not json", "[]", #"{"name":"someone.else","path":"/bin/sh"}"#, #"{"name":"app.crosspoint.bridge","path":"relative/sh"}"#, #"{"name":"app.crosspoint.bridge","path":"/bin"}"#] {
+        let origin = "chrome-extension://\(NativeHostInstaller.extensionID)/"
+        for broken in ["", "not json", "[]", #"{"name":"someone.else","path":"/bin/sh"}"#, #"{"name":"app.crosspoint.bridge","path":"relative/sh"}"#, #"{"name":"app.crosspoint.bridge","path":"/bin"}"#,
+                       // The browser would not start the host for our extension with any of these.
+                       #"{"name":"app.crosspoint.bridge","path":"/bin/sh"}"#,
+                       #"{"name":"app.crosspoint.bridge","path":"/bin/sh","type":"stdio","allowed_origins":["chrome-extension://someoneelse/"]}"#,
+                       #"{"name":"app.crosspoint.bridge","path":"/bin/sh","type":"pipe","allowed_origins":[""# + origin + #""]}"#] {
             try Data(broken.utf8).write(to: manifestURL("Chromium"))
             XCTAssertEqual(NativeHostInstaller.detectedBrowsers(applicationSupport: support).map(\.isInstalled), [false], broken)
         }
-        try Data(#"{"name":"app.crosspoint.bridge","path":"/bin/sh"}"#.utf8).write(to: manifestURL("Chromium"))
+        let working = #"{"name":"app.crosspoint.bridge","path":"/bin/sh","type":"stdio","allowed_origins":[""# + origin + #""]}"#
+        try Data(working.utf8).write(to: manifestURL("Chromium"))
         XCTAssertEqual(NativeHostInstaller.detectedBrowsers(applicationSupport: support).map(\.isInstalled), [true])
     }
 
@@ -249,5 +255,17 @@ final class NativeHostInstallerTests: XCTestCase {
 
         // Nothing installed: still fine.
         try NativeHostInstaller.uninstall(applicationSupport: support)
+    }
+
+    func testUninstallAlsoCleansUpAfterBrowsersThatWereRemoved() throws {
+        try makeProfile("Google/Chrome")
+        try makeProfile("Vivaldi")
+        try NativeHostInstaller.install(hostExecutable: host, applicationSupport: support)
+
+        // Vivaldi was deleted since; its profile folder, with our manifest,
+        // stayed. Removing does not ask which browsers are still installed.
+        try NativeHostInstaller.uninstall(applicationSupport: support)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manifestURL("Google/Chrome").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manifestURL("Vivaldi").path))
     }
 }

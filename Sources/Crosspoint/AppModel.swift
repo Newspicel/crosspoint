@@ -29,6 +29,12 @@ struct SourceRow: Identifiable, Equatable {
     /// Device behind an input row.
     var deviceUID: String?
     var tabs: [TabRow] = []
+    /// Set for a row that stands for more than itself: the system's
+    /// microphone, whose pins may be stored under either of its names.
+    var pinEndpoints: [EndpointID]?
+
+    /// Every endpoint a pin of this row may be stored under.
+    var endpoints: [EndpointID] { pinEndpoints ?? [id] }
 }
 
 struct TabRow: Identifiable, Equatable {
@@ -59,6 +65,12 @@ struct DestinationColumn: Identifiable, Equatable {
     /// The output macOS currently uses. Its pins follow the system output
     /// when that moves to another device.
     var isSystemDefault = false
+    /// Set for a column that stands for more than itself: the system's
+    /// output, whose pins may be stored under either of its names.
+    var pinEndpoints: [EndpointID]?
+
+    /// Every endpoint a pin of this column may be stored under.
+    var endpoints: [EndpointID] { pinEndpoints ?? [id] }
 }
 
 @MainActor @Observable
@@ -142,8 +154,12 @@ final class AppModel {
         if visible {
             refreshPermissions()
             engine?.refresh()   // what is shown should be current the moment it opens
+            updateBatteryPolling()
+        } else {
+            // Nobody is looking: stop asking, rather than ask once more.
+            batteryTask?.cancel()
+            batteryTask = nil
         }
-        updateBatteryPolling()
         updateMetering()
     }
 
@@ -166,6 +182,10 @@ final class AppModel {
     func battery(of device: DeviceInfo) -> HeadphoneStatus? {
         guard device.kind == .bluetooth else { return nil }
         return battery[device.uid] ?? sampleHeadphones
+    }
+
+    func battery(ofDeviceUID uid: String) -> HeadphoneStatus? {
+        environment.outputs.first { $0.uid == uid }.flatMap(battery(of:)) ?? sampleHeadphones
     }
 
     /// Battery in a few words, for a column that has no room for more: the
@@ -218,6 +238,7 @@ final class AppModel {
         guard let engine else { return }
         let text = "panel \(panelVisible ? "open" : "closed"), level meters \(state.levelMeters ? "on" : "off")\n"
             + engine.liveReport() + "\n"
+        try? FileManager.default.createDirectory(at: Self.supportDirectory, withIntermediateDirectories: true)
         try? text.write(to: Self.supportDirectory.appendingPathComponent("status.txt"), atomically: true, encoding: .utf8)
     }
 
@@ -290,6 +311,7 @@ final class AppModel {
         next.inputPriority.removeAll { $0.hasPrefix("CrosspointMic:") }
         next.noteDevices(outputs: environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid),
                          inputs: environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid))
+        next.rememberDeviceNames(environment.outputs + environment.inputs)
         rememberNames(in: &next)
         welcomeListeners(in: &next)
         if next != state {
@@ -299,21 +321,12 @@ final class AppModel {
         applyPlan()
     }
 
-    /// Keeps names of configured things, so they can still be shown when
-    /// the device is unplugged or the app is not running.
+    /// Keeps the names of configured apps, so they can still be shown when
+    /// the app is not running. Devices are noted by `rememberDeviceNames`.
     private func rememberNames(in state: inout RoutingState) {
         for (id, settings) in state.sources {
-            let name = apps.first { $0.id == id }?.name
-                ?? id.deviceUID.flatMap { uid in environment.inputs.first { $0.uid == uid }?.name }
-            if let name, settings.lastKnownName != name {
-                state.sources[id]?.lastKnownName = name
-            }
-            for destination in (settings.routes ?? [:]).keys {
-                guard let uid = destination.deviceUID, let name = deviceName(uid),
-                      state.destinations[destination]?.lastKnownName != name
-                else { continue }
-                state.updateDestination(destination) { $0.lastKnownName = name }
-            }
+            guard let name = apps.first(where: { $0.id == id })?.name, settings.lastKnownName != name else { continue }
+            state.sources[id]?.lastKnownName = name
         }
     }
 
@@ -338,10 +351,6 @@ final class AppModel {
         }
     }
 
-    private func deviceName(_ uid: String) -> String? {
-        environment.outputs.first { $0.uid == uid }?.name
-    }
-
     private func applyPlan() {
         plan = Resolver.resolve(state: state, environment: environment)
         engine?.apply(plan)
@@ -358,53 +367,17 @@ final class AppModel {
 
     // MARK: Intents
 
-    // The device macOS is using stands for two things at once: itself, and
-    // "wherever the system goes". A pin made there follows the system; a pin
-    // on any other device stays on that device.
-
-    private func sourceIDs(for row: SourceRow) -> [EndpointID] {
-        if row.isSystemDefault, let uid = row.deviceUID { return [.primaryInput, .device(uid)] }
-        return [row.id]
-    }
-
-    private func destinationIDs(for column: DestinationColumn) -> [EndpointID] {
-        if column.isSystemDefault, let uid = column.deviceUID { return [.primaryOutput, .device(uid)] }
-        return [column.id]
-    }
-
-    /// Every stored route that the pin at this crossing stands for.
-    private func routes(from row: SourceRow, to column: DestinationColumn) -> [(EndpointID, EndpointID, Double)] {
-        var found: [(EndpointID, EndpointID, Double)] = []
-        for source in sourceIDs(for: row) {
-            let routes = state.routes(for: source, kind: row.kind)
-            for destination in destinationIDs(for: column) {
-                if let gain = routes[destination] { found.append((source, destination, gain)) }
-            }
-        }
-        return found
-    }
+    // The system's row and column each stand for two stored endpoints.
+    // Which ones is decided in RouteCore's `Matrix`, next to the resolver;
+    // the rows and columns here carry that answer as `endpoints`.
 
     func toggleRoute(from row: SourceRow, to column: DestinationColumn) {
-        let existing = routes(from: row, to: column)
-        mutate { state in
-            if existing.isEmpty {
-                state.toggleRoute(from: sourceIDs(for: row)[0], kind: row.kind, to: destinationIDs(for: column)[0])
-            } else {
-                for (source, destination, _) in existing {
-                    state.toggleRoute(from: source, kind: row.kind, to: destination)
-                }
-            }
-        }
+        mutate { $0.togglePin(sources: row.endpoints, kind: row.kind, destinations: column.endpoints) }
         ensurePermission(for: row.kind)
     }
 
     func setRouteGain(_ gain: Double, from row: SourceRow, to column: DestinationColumn) {
-        let existing = routes(from: row, to: column)
-        mutate { state in
-            for (source, destination, _) in existing {
-                state.setRouteGain(gain, from: source, kind: row.kind, to: destination)
-            }
-        }
+        mutate { $0.setPinGain(gain, sources: row.endpoints, kind: row.kind, destinations: column.endpoints) }
     }
 
     func setVolume(_ volume: Double, for row: SourceRow) {
@@ -423,7 +396,9 @@ final class AppModel {
     }
 
     func reset(_ row: SourceRow) {
-        mutate { $0.resetSource(row.id) }
+        // The system microphone's row also shows the pins stored under the
+        // device itself; a reset that left those would not look like one.
+        mutate { $0.resetSources(row.endpoints) }
     }
 
     func setVolume(_ volume: Double, for column: DestinationColumn) {
@@ -548,31 +523,27 @@ final class AppModel {
     func settings(for column: DestinationColumn) -> DestinationSettings { state.settings(forDestination: column.id) }
 
     func routeGain(from row: SourceRow, to column: DestinationColumn) -> Double? {
-        routes(from: row, to: column).map(\.2).max()
+        state.pinGain(sources: row.endpoints, kind: row.kind, destinations: column.endpoints)
     }
 
+    /// Which rows there are is RouteCore's decision; here they get their
+    /// icon and wording.
     var inputRows: [SourceRow] {
-        var rows: [SourceRow] = []
-        for device in environment.inputs where !device.isCrosspointBus && state.isEnabled(device.uid, input: true) {
-            // The microphone macOS uses is the row whose pins follow the system.
-            let isDefault = device.uid == plan.primaryInputUID
-            rows.append(SourceRow(id: isDefault ? .primaryInput : .device(device.uid), kind: .input,
-                                  name: device.name, subtitle: isDefault ? "System input" : nil,
-                                  symbol: Self.symbol(for: device, input: true),
-                                  isOnline: true, isPlaying: false,
-                                  isSystemDefault: isDefault, deviceUID: device.uid))
+        Matrix.inputRows(state: state, environment: environment, plan: plan).map { row in
+            let device = environment.inputs.first { $0.uid == row.deviceUID }
+            guard row.isOnline, let device else {
+                // A configured microphone that is unplugged right now.
+                return SourceRow(id: row.id, kind: .input, name: row.name ?? "Unknown input",
+                                 subtitle: "Not connected", symbol: "mic.slash",
+                                 isOnline: false, isPlaying: false, deviceUID: row.deviceUID)
+            }
+            return SourceRow(id: row.id, kind: .input, name: device.name,
+                             subtitle: row.isSystemDefault ? "System input" : nil,
+                             symbol: Self.symbol(for: device, input: true),
+                             isOnline: true, isPlaying: false,
+                             isSystemDefault: row.isSystemDefault, deviceUID: device.uid,
+                             pinEndpoints: row.endpoints)
         }
-        // Configured microphones that are unplugged right now.
-        for (id, settings) in state.sources.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
-            guard let uid = id.deviceUID, settings.routes?.isEmpty == false,
-                  state.isEnabled(uid, input: true),
-                  !rows.contains(where: { $0.deviceUID == uid })
-            else { continue }
-            rows.append(SourceRow(id: id, kind: .input, name: settings.lastKnownName ?? "Unknown input",
-                                  subtitle: "Not connected", symbol: "mic.slash",
-                                  isOnline: false, isPlaying: false, deviceUID: uid))
-        }
-        return rows
     }
 
     var appRows: [SourceRow] {
@@ -631,32 +602,23 @@ final class AppModel {
     }
 
     var columns: [DestinationColumn] {
-        var columns: [DestinationColumn] = []
-        for device in environment.outputs where !device.isCrosspointBus && state.isEnabled(device.uid, input: false) {
-            let isDefault = device.uid == plan.primaryOutputUID
-            columns.append(DestinationColumn(id: .device(device.uid), name: device.name,
-                                             subtitle: isDefault ? "System output" : batterySummary(of: device),
-                                             symbol: Self.symbol(for: device, input: false),
-                                             isOnline: true, deviceUID: device.uid, meterKey: device.uid,
-                                             isSystemDefault: isDefault))
-        }
-        // The system output first: that is where most pins are.
-        columns.sort { $0.isSystemDefault && !$1.isSystemDefault }
+        // Which columns there are is RouteCore's decision; here they get
+        // their icon and wording.
+        var columns: [DestinationColumn] = Matrix.deviceColumns(state: state, environment: environment, plan: plan)
+            .compactMap { column in
+                guard let device = environment.outputs.first(where: { $0.uid == column.deviceUID }) else { return nil }
+                return DestinationColumn(id: column.id, name: device.name,
+                                         subtitle: column.isSystemDefault ? "System output" : batterySummary(of: device),
+                                         symbol: Self.symbol(for: device, input: false),
+                                         isOnline: true, deviceUID: device.uid, meterKey: device.uid,
+                                         isSystemDefault: column.isSystemDefault,
+                                         pinEndpoints: column.endpoints)
+            }
         columns += listenerColumns
         // Destinations that hold routes but are not connected.
-        var offline: Set<EndpointID> = []
-        for settings in state.sources.values {
-            for destination in (settings.routes ?? [:]).keys {
-                // Turned-off devices are hidden, not shown as unplugged.
-                guard let uid = destination.deviceUID, state.isEnabled(uid, input: false),
-                      !columns.contains(where: { $0.id == destination })
-                else { continue }
-                offline.insert(destination)
-            }
-        }
-        for id in offline.sorted(by: { $0.rawValue < $1.rawValue }) {
+        for column in Matrix.unpluggedColumns(state: state, shown: columns.map(\.id)) {
             columns.append(DestinationColumn(
-                id: id, name: state.destinations[id]?.lastKnownName ?? "Unknown device",
+                id: column.id, name: column.name ?? "Unknown device",
                 subtitle: "Not connected", symbol: "bolt.horizontal.circle", isOnline: false, deviceUID: nil))
         }
         return columns
@@ -695,8 +657,7 @@ final class AppModel {
     private func priorityList(_ priority: [String], in devices: [DeviceInfo]) -> [DeviceInfo] {
         priority.map { uid in
             devices.first { $0.uid == uid }
-                ?? DeviceInfo(uid: uid, name: state.destinations[.device(uid)]?.lastKnownName
-                    ?? state.sources[.device(uid)]?.lastKnownName ?? uid)
+                ?? DeviceInfo(uid: uid, name: state.deviceName(uid) ?? uid)
         }
     }
 

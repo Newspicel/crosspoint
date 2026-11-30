@@ -40,6 +40,10 @@ extension AudioObjectID {
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(self, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
         let count = Int(size) / MemoryLayout<T>.stride
+        // A size smaller than one element would be written past the end of
+        // an array that has room for none.
+        guard count > 0 else { return [] }
+        size = UInt32(count * MemoryLayout<T>.stride)
         return [T](unsafeUninitializedCapacity: count) { buffer, initialized in
             let status = AudioObjectGetPropertyData(self, &address, 0, nil, &size, buffer.baseAddress!)
             initialized = status == noErr ? Int(size) / MemoryLayout<T>.stride : 0

@@ -6,10 +6,15 @@ import Foundation
 /// Crosspoint extension.
 ///
 /// Threading: all socket work happens on a private serial queue. `sessions`
-/// and `onSessionsChanged` belong to the main queue. `start`, `stop`,
-/// `setVolume` and `setMuted` may be called from any thread except from inside
-/// the private queue (which no public callback ever runs on).
-public final class BrowserBridgeServer {
+/// and `onSessionsChanged` belong to the main actor, which the compiler
+/// checks. `start`, `stop`, `setVolume` and `setMuted` may be called from any
+/// thread except from inside the private queue (which no public callback
+/// ever runs on).
+///
+/// `@unchecked`: everything under "State confined to `queue`" is only
+/// touched on that queue. That half is kept by this file, not by the
+/// compiler.
+public final class BrowserBridgeServer: @unchecked Sendable {
     public enum ServerError: Error, LocalizedError, Equatable {
         /// The socket path does not fit into `sockaddr_un` (103 bytes).
         case socketPathTooLong(String)
@@ -39,14 +44,13 @@ public final class BrowserBridgeServer {
             .appendingPathComponent("bridge.sock", isDirectory: false)
     }
 
-    /// Always invoked on the main queue.
-    public var onSessionsChanged: (([BrowserSession]) -> Void)?
+    @MainActor public var onSessionsChanged: (@MainActor ([BrowserSession]) -> Void)?
 
-    /// Read on the main queue. A volume or mute set through this server shows
-    /// up here right away, before the extension confirms it.
-    public private(set) var sessions: [BrowserSession] = []
+    /// A volume or mute set through this server shows up here right away,
+    /// before the extension confirms it.
+    @MainActor public private(set) var sessions: [BrowserSession] = []
 
-    // MARK: Tunables (internal so tests can shorten them)
+    // MARK: Tunables (internal so tests can shorten them; set before `start`)
 
     /// A longer line without a newline drops the client.
     var maxLineLength = 4 * 1024 * 1024
@@ -387,7 +391,8 @@ private struct Pending {
     var mutedDeadline = Date.distantPast
 }
 
-private final class Connection {
+/// Belongs to the server's queue, like the rest of its state.
+private final class Connection: @unchecked Sendable {
     let id = UUID()
     let fd: Int32
     var source: DispatchSourceRead?

@@ -225,9 +225,65 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         var state = RoutingState()
         state.toggleRoute(from: spotify, kind: .app, to: .device("airpods"))
         state.updateDestination(.device("airpods")) { $0.volume = 0.5 }
-        state.updateDestination(.primaryOutput) { $0.muted = true }
+        state.updateDestination(.device("speakers")) { $0.muted = true }
         let routes = plan(state, environment(), spotify)?.routes
         #expect(routes == [RoutePlan(deviceUID: "airpods", gain: 0.5), RoutePlan(deviceUID: "speakers", gain: 0)])
+    }
+
+    // The system output's column is the device itself: its software volume
+    // has to reach apps that are simply left on "wherever the system plays".
+
+    @Test func softwareVolumeOfTheSystemOutputScalesAppsLeftOnTheDefault() {
+        var state = RoutingState()
+        state.updateDestination(.device("speakers")) { $0.volume = 0.5 }
+        let source = plan(state, environment(), spotify)
+        #expect(source?.managed == true)
+        #expect(source?.routes == [RoutePlan(deviceUID: "speakers", gain: 0.5)])
+    }
+
+    @Test func softwareMuteOfTheSystemOutputSilencesAppsLeftOnTheDefault() {
+        var state = RoutingState()
+        state.updateDestination(.device("speakers")) { $0.muted = true }
+        let source = plan(state, environment(), spotify)
+        #expect(source?.managed == true)
+        #expect(source?.routes == [RoutePlan(deviceUID: "speakers", gain: 0)])
+    }
+
+    // The system microphone is one row that stands for "the system input"
+    // and for the device behind it. It is recorded once.
+
+    @Test func theSystemMicrophoneIsRecordedOnceEvenWhenPinnedBothWays() {
+        var state = RoutingState()
+        state.toggleRoute(from: .primaryInput, kind: .input, to: discordIn)
+        state.toggleRoute(from: .device("builtin-mic"), kind: .input, to: discordIn)
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        let recording = resolved.sources.filter { $0.captureDeviceUID == "builtin-mic" }
+        #expect(recording.map(\.id) == [.primaryInput])
+        #expect(recording.first?.routes == [RoutePlan(deviceUID: "CrosspointFeed:0", listener: discordIn, gain: 1)])
+    }
+
+    @Test func aPinMadeOnTheDeviceIsCarriedByTheSystemMicrophoneRow() {
+        var state = RoutingState()
+        state.toggleRoute(from: .device("builtin-mic"), kind: .input, to: discordIn)
+        let source = plan(state, environment(), .primaryInput)
+        #expect(source?.managed == true)
+        #expect(source?.routes.compactMap(\.listener) == [discordIn])
+        #expect(plan(state, environment(), .device("builtin-mic")) == nil)
+    }
+
+    @Test func mutingTheSystemMicrophoneRowSilencesPinsMadeOnTheDevice() {
+        var state = RoutingState()
+        state.toggleRoute(from: .device("builtin-mic"), kind: .input, to: discordIn)
+        state.updateSource(.primaryInput) { $0.muted = true }
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        #expect(resolved.sources.filter { $0.captureDeviceUID == "builtin-mic" }.allSatisfy { $0.routes.isEmpty })
+    }
+
+    @Test func aMicrophoneThatIsNotTheSystemInputKeepsItsOwnRow() {
+        var state = RoutingState()
+        state.toggleRoute(from: .device("airpods"), kind: .input, to: discordIn)
+        #expect(plan(state, environment(), .device("airpods"))?.managed == true)
+        #expect(plan(state, environment(), .primaryInput)?.managed == false)
     }
 }
 
@@ -388,6 +444,54 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         let json = try #require(String(data: Data(contentsOf: url), encoding: .utf8))
         #expect(json.contains("\"app:x\""))
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+
+    @Test func namesOfDevicesAreKeptForWhenTheyAreUnplugged() throws {
+        var state = RoutingState()
+        let noted = state.rememberDeviceNames(environment().outputs + environment().inputs)
+        #expect(noted)
+        #expect(state.deviceNames["focusrite"] == "Focusrite 2i2")
+        #expect(state.deviceNames["builtin-mic"] == "MacBook Pro Microphone")
+        // Our own virtual devices are never on a list that would show them.
+        #expect(state.deviceNames["CrosspointMic:0"] == nil)
+        // Nothing new: nothing to save.
+        let notedAgain = state.rememberDeviceNames(environment().outputs)
+        #expect(!notedAgain)
+
+        let reloaded = try JSONDecoder().decode(RoutingState.self, from: JSONEncoder().encode(state))
+        #expect(reloaded.deviceNames == state.deviceNames)
+        let old = try JSONDecoder().decode(RoutingState.self, from: Data("{}".utf8))
+        #expect(old.deviceNames.isEmpty)
+    }
+
+    @Test func aFileThatCannotBeReadIsKeptNotOverwritten() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("crosspoint-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("state.json")
+        let damaged = Data("{\"sources\": 12".utf8)
+        try damaged.write(to: url)
+
+        let store = StateStore(url: url)
+        #expect(store.load() == RoutingState())
+        store.save(RoutingState(), after: 0)
+        store.flush()
+        #expect(try Data(contentsOf: folder.appendingPathComponent("state.unreadable.json")) == damaged)
+    }
+
+    @Test func flushDoesNotRepeatASaveThatWasAlreadyWritten() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("crosspoint-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("state.json")
+        let store = StateStore(url: url)
+        store.save(RoutingState(), after: 0)
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: url.path), Date() < deadline { usleep(5_000) }
+        try #require(FileManager.default.fileExists(atPath: url.path))
+        try FileManager.default.removeItem(at: url)
+
+        store.flush()
+        #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 }
 

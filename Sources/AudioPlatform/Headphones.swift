@@ -1,7 +1,5 @@
 import CoreAudio
-import CoreBluetooth
 import Foundation
-import IOBluetooth
 
 /// Battery of Bluetooth headphones, in percent, where they report it.
 public struct HeadphoneStatus: Equatable, Sendable {
@@ -44,8 +42,9 @@ public enum ListeningMode: UInt32, Sendable, CaseIterable {
 /// Neither has a documented interface. The listening mode is a property of
 /// the headphones' own Core Audio device (found by the pods-control
 /// project, github.com/raulgg/pods-control); the battery comes from the
-/// Bluetooth framework's device object. Both are looked up at run time, so
-/// if a future macOS drops them the controls simply do not appear.
+/// system's own Bluetooth report. Both are looked up at run time, so if a
+/// future macOS drops them the controls simply do not appear. Neither needs
+/// Bluetooth access.
 public enum Headphones {
     // Core Audio properties of an Apple Bluetooth audio device.
     private static let modeSelector: AudioObjectPropertySelector = 0x6C73_746D      // 'lstm'
@@ -87,16 +86,6 @@ public enum Headphones {
         device.write(modeSelector, value: mode.rawValue)
     }
 
-    /// Bluetooth access, which macOS asks for the first time it is used.
-    public static var permission: PermissionStatus {
-        switch CBCentralManager.authorization {
-        case .allowedAlways: .authorized
-        case .denied, .restricted: .denied
-        case .notDetermined: .notDetermined
-        @unknown default: .unknown
-        }
-    }
-
     /// Core Audio names a Bluetooth device after its address:
     /// `AA-BB-CC-DD-EE-FF:output`.
     static func address(fromDeviceUID uid: String) -> String? {
@@ -130,8 +119,13 @@ public enum Headphones {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return [:] }
+        // The tool normally answers within a second. One that hangs would
+        // hold this thread, and every later read, for good.
+        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeout)
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        timeout.cancel()
         var result: [String: HeadphoneStatus] = [:]
         for (uid, address) in addresses {
             result[uid] = parseReport(data, address: address.replacingOccurrences(of: "-", with: ":").uppercased())
@@ -163,21 +157,5 @@ public enum Headphones {
             }
         }
         return nil
-    }
-
-    /// The first call makes macOS ask for Bluetooth access. Returns `nil`
-    /// for anything that is not a connected Bluetooth device.
-    public static func status(forDeviceUID uid: String) -> HeadphoneStatus? {
-        guard let address = address(fromDeviceUID: uid),
-              let device = IOBluetoothDevice(addressString: address), device.isConnected()
-        else { return nil }
-        func battery(_ key: String) -> Int? {
-            guard device.responds(to: NSSelectorFromString(key)),
-                  let value = (device.value(forKey: key) as? NSNumber)?.intValue, value > 0, value <= 100
-            else { return nil }
-            return value
-        }
-        return HeadphoneStatus(batteryLeft: battery("batteryPercentLeft"), batteryRight: battery("batteryPercentRight"),
-                               batteryCase: battery("batteryPercentCase"), batterySingle: battery("batteryPercentSingle"))
     }
 }

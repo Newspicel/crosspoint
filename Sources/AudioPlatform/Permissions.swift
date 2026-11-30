@@ -16,8 +16,10 @@ public enum AudioCapturePermission {
     private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
     private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
 
-    private static let service = "kTCCServiceAudioCapture" as CFString
-    private static let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
+    private static let service = "kTCCServiceAudioCapture"
+    // A library handle never changes once it is there, and `dlsym` may be
+    // called with it from any thread.
+    private nonisolated(unsafe) static let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
 
     private static let preflight: Preflight? = {
         guard let handle, let symbol = dlsym(handle, "TCCAccessPreflight") else { return nil }
@@ -31,7 +33,7 @@ public enum AudioCapturePermission {
 
     public static var status: PermissionStatus {
         guard let preflight else { return .unknown }
-        switch preflight(service, nil) {
+        switch preflight(service as CFString, nil) {
         case 0: return .authorized
         case 1: return .denied
         default: return .notDetermined
@@ -44,7 +46,7 @@ public enum AudioCapturePermission {
             completion(true)
             return
         }
-        request(service, nil) { granted in
+        request(service as CFString, nil) { granted in
             DispatchQueue.main.async { completion(granted) }
         }
     }
@@ -92,7 +94,8 @@ public enum MicrophoneMode: Int, Sendable, CaseIterable {
     // Mode first, then the app: the other way round crashes.
     private typealias SetMode = @convention(c) (Int, CFString) -> Void
 
-    private static let library = dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW)
+    // As above: set once, read from anywhere.
+    private nonisolated(unsafe) static let library = dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW)
 
     private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
         guard let library, let pointer = dlsym(library, name) else { return nil }

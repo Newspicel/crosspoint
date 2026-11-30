@@ -64,6 +64,14 @@ again after every rebuild.
 
 ## Development
 
+Everything at once:
+
+```bash
+Scripts/test.sh
+```
+
+Or one part at a time:
+
 ```bash
 swift test
 ```

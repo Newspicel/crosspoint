@@ -62,7 +62,8 @@ mic ──device IOProc┼─► per-route ring ─────┼── output 
   `mutedWhenTapped`, so its original output is silent and we replay it where
   the matrix says.
 - An app in its default state (100 %, playing only on the system output) is not touched at all: zero added latency. Its tap is only used
-  for the level meter while the panel is open.
+  for the level meter, while the panel is open and level meters are
+  switched on (they are off by default).
 - Every route owns a single-writer single-reader ring. While source and
   output run at the same rate and stay in step, the reader copies: every
   sample goes out bit for bit as it came in. When the rates differ or the

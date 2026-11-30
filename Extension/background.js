@@ -504,22 +504,26 @@ ready.then(() => {
 // ---------------------------------------------------------------------------
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (typeof changeInfo.url === 'string' && synced.has(tabId) && !isSyncedSite(changeInfo.url)) {
-    // The tab left the synced site: back to the separate gain stage.
-    forgetSync(tabId);
-    pushGain(tabId);
-    scheduleSnapshot();
-  }
-  if ('audible' in changeInfo || 'mutedInfo' in changeInfo) {
-    scheduleSnapshot();
-    return;
-  }
-  if ('title' in changeInfo || 'favIconUrl' in changeInfo || 'url' in changeInfo) {
-    // Only tabs that are in the snapshot matter.
-    if (tab.audible || (tab.mutedInfo && tab.mutedInfo.muted) || volumes.has(tabId) || synced.has(tabId)) {
+  // This event may be what started the worker; which tabs are synced or
+  // turned down is only known once the stored state has been read.
+  ready.then(() => {
+    if (typeof changeInfo.url === 'string' && synced.has(tabId) && !isSyncedSite(changeInfo.url)) {
+      // The tab left the synced site: back to the separate gain stage.
+      forgetSync(tabId);
+      pushGain(tabId);
       scheduleSnapshot();
     }
-  }
+    if ('audible' in changeInfo || 'mutedInfo' in changeInfo) {
+      scheduleSnapshot();
+      return;
+    }
+    if ('title' in changeInfo || 'favIconUrl' in changeInfo || 'url' in changeInfo) {
+      // Only tabs that are in the snapshot matter.
+      if (tab.audible || (tab.mutedInfo && tab.mutedInfo.muted) || volumes.has(tabId) || synced.has(tabId)) {
+        scheduleSnapshot();
+      }
+    }
+  });
 });
 
 chrome.tabs.onCreated.addListener(() => {

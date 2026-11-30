@@ -16,15 +16,18 @@ public struct Levels: Sendable {
 /// All Core Audio work happens on one private queue. The public properties
 /// are main-thread mirrors.
 public final class AudioEngine: RoutingBackend, @unchecked Sendable {
-    // MARK: Main-thread state
+    // MARK: Main-actor state (the compiler checks this half)
 
-    public private(set) var environment = Environment()
-    public private(set) var apps: [AudioApp] = []
-    public private(set) var levels = Levels()
-    public var onEnvironmentChanged: (() -> Void)?
-    public var onLevelsChanged: (() -> Void)?
+    @MainActor public private(set) var environment = Environment()
+    @MainActor public private(set) var apps: [AudioApp] = []
+    @MainActor public private(set) var levels = Levels()
+    @MainActor public var onEnvironmentChanged: (@MainActor () -> Void)?
+    @MainActor public var onLevelsChanged: (@MainActor () -> Void)?
 
     // MARK: Engine-queue state
+    //
+    // Only touched on `queue`. This half is kept by this file, not by the
+    // compiler, which is what `@unchecked Sendable` above stands for.
 
     private let queue = DispatchQueue(label: "crosspoint.engine", qos: .userInitiated)
     private var processes = ProcessCatalog()
@@ -38,7 +41,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var lastActivity: [UInt64] = []
     private var systemListeners: [PropertyListener] = []
     private var processListeners: [AudioObjectID: [PropertyListener]] = [:]
-    private var rateListeners: [AudioObjectID: PropertyListener] = [:]
+    private var rateListeners: [AudioObjectID: [PropertyListener]] = [:]
     private var volumeListeners: [AudioObjectID: [PropertyListener]] = [:]
     /// Switched-off devices we hold exclusively, by UID.
     private var locks: [String: AudioObjectID] = [:]
@@ -48,6 +51,9 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var sentSlotMap: [pid_t: Int] = [:]
     private var refreshScheduled = false
     private var started = false
+    /// Set by `shutdown`. A refresh that was already scheduled must not
+    /// build taps and locks again after everything was released.
+    private var stopped = false
     private var defaultOutputUID: String?
     /// Set when a tap-only aggregate turned out not to run on this system.
     /// Taps then borrow the default output device as their clock.
@@ -59,7 +65,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
 
     public func start() {
         queue.async { [self] in
-            guard !started else { return }
+            guard !started, !stopped else { return }
             started = true
             let refresh: () -> Void = { [weak self] in self?.scheduleRefresh() }
             for selector in [kAudioHardwarePropertyDevices,
@@ -145,6 +151,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// Releases every tap so no app stays muted. Blocks until done.
     public func shutdown() {
         queue.sync {
+            stopped = true
             meterTimer?.cancel()
             meterTimer = nil
             activityTimer?.cancel()
@@ -160,8 +167,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
-    public func level(of source: EndpointID) -> Float { levels.sources[source] ?? 0 }
-    public func level(ofDevice uid: String) -> Float { levels.devices[uid] ?? 0 }
+    @MainActor public func level(of source: EndpointID) -> Float { levels.sources[source] ?? 0 }
+    @MainActor public func level(ofDevice uid: String) -> Float { levels.devices[uid] ?? 0 }
 
     /// What the running engine is recording and playing right now, as
     /// plain text. Unlike `diagnosticReport` this is the live state of this
@@ -240,6 +247,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     }
 
     private func refreshEnvironment() {
+        guard !stopped else { return }
         lastActivity = ProcessCatalog.activitySignature()
         let devices = DeviceCatalog.snapshot()
         defaultOutputUID = devices.defaultOutputUID
@@ -337,7 +345,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     // MARK: Reconciliation
 
     private func reconcile() {
-        guard started else { return }
+        guard started, !stopped else { return }
         let appsByID = Dictionary(currentApps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let canCapture = AudioCapturePermission.status != .denied
             && AudioCapturePermission.status != .notDetermined
@@ -347,7 +355,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         for (id, capture) in captures where capture.lostClock { captures[id] = nil }
         for (id, capture) in captures where !capture.isCurrent {
             if capture.tap != nil {
-                capture.refreshSampleRate()
+                capture.refreshFormat()
             } else {
                 captures[id] = nil
             }
@@ -502,15 +510,20 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     }
 
     /// A device that switches sample rate (AirPods going into call mode)
-    /// needs its routes rebuilt, or everything on it changes pitch.
+    /// needs its routes rebuilt, or everything on it changes pitch. One
+    /// whose buffer size another app raised needs them rebuilt with a
+    /// larger cushion, or they run dry.
     private func watchSampleRates() {
         var devices = Set(sinks.values.map(\.unit.deviceID))
         devices.formUnion(captures.values.map(\.unit.deviceID))
         rateListeners = rateListeners.filter { devices.contains($0.key) }
         for device in devices where rateListeners[device] == nil {
-            rateListeners[device] = PropertyListener(
-                object: device, selector: kAudioDevicePropertyNominalSampleRate, queue: queue
-            ) { [weak self] in self?.reconcile() }
+            rateListeners[device] = [kAudioDevicePropertyNominalSampleRate,
+                                     kAudioDevicePropertyBufferFrameSize].compactMap { selector in
+                PropertyListener(object: device, selector: selector, queue: queue) { [weak self] in
+                    self?.reconcile()
+                }
+            }
         }
     }
 

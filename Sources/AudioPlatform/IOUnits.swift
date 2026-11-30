@@ -3,8 +3,12 @@ import Foundation
 import RTAudio
 import RouteCore
 
+// The classes in this file belong to the engine's queue: they are created,
+// used and released there and nowhere else. `@unchecked Sendable` says that
+// this is kept by the engine, not checked by the compiler.
+
 /// One IOProc on a device. Owns the real-time context the proc runs with.
-final class IOUnit {
+final class IOUnit: @unchecked Sendable {
     let deviceID: AudioObjectID
     let io: OpaquePointer
     private var procID: AudioDeviceIOProcID?
@@ -61,7 +65,7 @@ final class IOUnit {
 }
 
 /// An output device we mix into.
-final class SinkUnit {
+final class SinkUnit: @unchecked Sendable {
     /// What tells sinks apart: the device, or for a slot of the virtual mic
     /// the app that listens on it.
     let key: String
@@ -109,8 +113,12 @@ final class SinkUnit {
 
     func start() -> Bool { unit.start() }
 
+    /// `false` when the device was replaced or changed its sample rate or
+    /// buffer size. Routes are cushioned for the buffer they were made
+    /// with; a larger one would run them dry on every cycle.
     var isCurrent: Bool {
         AudioObjectID.device(forUID: uid) == unit.deviceID && unit.sampleRate == sampleRate
+            && unit.bufferFrames == bufferFrames
     }
 
     deinit {
@@ -120,7 +128,7 @@ final class SinkUnit {
 }
 
 /// A process tap plus the private aggregate device that delivers its audio.
-final class ProcessTap {
+final class ProcessTap: @unchecked Sendable {
     let tapID: AudioObjectID
     let aggregateID: AudioObjectID
     private(set) var processes: [AudioObjectID]
@@ -198,7 +206,7 @@ final class ProcessTap {
 }
 
 /// A source being captured: an app through a tap, or an input device.
-final class CaptureUnit {
+final class CaptureUnit: @unchecked Sendable {
     struct Route {
         let route: OpaquePointer
         let sink: SinkUnit
@@ -212,6 +220,8 @@ final class CaptureUnit {
     /// Device clocking the tap's aggregate, if one was needed.
     let clockUID: String?
     private(set) var sampleRate: Double
+    /// The device's buffer size the routes were cushioned for.
+    private(set) var bufferFrames: UInt32
     var routes: [String: Route] = [:]
 
     /// Captures an app.
@@ -231,6 +241,7 @@ final class CaptureUnit {
         self.clockUID = clockUID
         inputUID = nil
         sampleRate = rate
+        bufferFrames = unit.bufferFrames
     }
 
     /// Captures an input device.
@@ -251,16 +262,15 @@ final class CaptureUnit {
         self.clockUID = nil
         self.inputUID = inputUID
         sampleRate = rate
+        bufferFrames = unit.bufferFrames
     }
 
     func start() -> Bool { unit.start() }
 
-    var bufferFrames: UInt32 { unit.bufferFrames }
-
     /// `false` when the underlying device changed and routes must be rebuilt.
     var isCurrent: Bool {
         if let inputUID, AudioObjectID.device(forUID: inputUID) != unit.deviceID { return false }
-        return unit.sampleRate == sampleRate
+        return unit.sampleRate == sampleRate && unit.bufferFrames == bufferFrames
     }
 
     /// The device that clocked this tap was unplugged; it has to be rebuilt.
@@ -294,8 +304,15 @@ final class CaptureUnit {
         let target = Double(bufferFrames) + Double(sink.bufferFrames) * ratio + sampleRate * 0.005
         guard let route = cp_route_create(sampleRate, sink.sampleRate, UInt32(target)) else { return }
         cp_route_set_gain(route, gain)
-        guard cp_sink_attach(sink.sink, route) == 0, cp_source_attach(source, route) == 0 else {
+        guard cp_sink_attach(sink.sink, route) == 0 else {
+            cp_route_destroy(route)
+            log.error("No free route slot on \(sink.key, privacy: .public)")
+            return
+        }
+        guard cp_source_attach(source, route) == 0 else {
+            // The output's audio thread may already be reading the route.
             cp_sink_detach(sink.sink, route)
+            cp_io_wait_cycle(sink.unit.io)
             cp_route_destroy(route)
             log.error("No free route slot for \(self.id.rawValue, privacy: .public)")
             return
@@ -336,10 +353,12 @@ final class CaptureUnit {
         for key in Array(routes.keys) { disconnect(key) }
     }
 
-    /// Adopts the current sample rate after `isCurrent` turned false for an app.
-    func refreshSampleRate() {
+    /// Adopts the current sample rate and buffer size after `isCurrent`
+    /// turned false for an app.
+    func refreshFormat() {
         disconnectAll()
         sampleRate = unit.sampleRate
+        bufferFrames = unit.bufferFrames
     }
 
     var peak: Float { cp_source_take_peak(source) }

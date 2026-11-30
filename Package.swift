@@ -22,33 +22,23 @@ let package = Package(
         .target(
             name: "AudioPlatform",
             dependencies: ["RouteCore", "RTAudio"],
-            swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("AppKit"),
-                .linkedFramework("IOBluetooth"),
-                .linkedFramework("CoreBluetooth"),
             ]
         ),
 
         // Socket server the browser extension's native host connects to.
-        .target(
-            name: "BrowserBridge",
-            swiftSettings: [.swiftLanguageMode(.v5)]
-        ),
+        .target(name: "BrowserBridge"),
 
         // Native messaging host launched by Chromium browsers.
-        .executableTarget(
-            name: "CrosspointBridge",
-            swiftSettings: [.swiftLanguageMode(.v5)]
-        ),
+        .executableTarget(name: "CrosspointBridge"),
 
         // The menu bar app.
         .executableTarget(
             name: "Crosspoint",
-            dependencies: ["RouteCore", "AudioPlatform", "BrowserBridge"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            dependencies: ["RouteCore", "AudioPlatform", "BrowserBridge"]
         ),
 
         .testTarget(name: "RouteCoreTests", dependencies: ["RouteCore"]),

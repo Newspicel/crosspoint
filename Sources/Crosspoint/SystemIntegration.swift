@@ -57,18 +57,30 @@ enum SystemIntegration {
     /// macOS asks for an administrator password; nothing runs without it.
     /// Returns an error message, or `nil` on success or when cancelled.
     static func installDriver() async -> String? {
-        guard let source = bundledDriver else { return "This build does not contain the driver." }
+        guard let bundled = bundledDriver else { return "This build does not contain the driver." }
+        let source = shellQuoted(bundled.path)
+        let target = shellQuoted(installedDriverPath)
+        // The signature is checked first: the audio server refuses a driver
+        // that fails it, and the working copy should not be removed for one.
         return await runPrivileged("""
-        /bin/rm -rf '\(installedDriverPath)' && \
+        /usr/bin/codesign --verify --strict \(source) && \
+        /bin/rm -rf \(target) && \
         /bin/mkdir -p /Library/Audio/Plug-Ins/HAL && \
-        /bin/cp -R '\(source.path)' '\(installedDriverPath)' && \
-        /usr/sbin/chown -R root:wheel '\(installedDriverPath)' && \
+        /bin/cp -R \(source) \(target) && \
+        /usr/sbin/chown -R root:wheel \(target) && \
         /usr/bin/killall coreaudiod
         """)
     }
 
     static func uninstallDriver() async -> String? {
-        await runPrivileged("/bin/rm -rf '\(installedDriverPath)' && /usr/bin/killall coreaudiod")
+        await runPrivileged("/bin/rm -rf \(shellQuoted(installedDriverPath)) && /usr/bin/killall coreaudiod")
+    }
+
+    /// A path as one word of a shell command, whatever it contains. The app
+    /// can sit in a folder with an apostrophe in its name, and this command
+    /// runs as root.
+    static func shellQuoted(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Runs a shell command as administrator through the system's own
@@ -143,23 +155,43 @@ enum SystemIntegration {
         guard let source = bundledExtension else { return "This build does not contain the extension." }
         let files = FileManager.default
         let target = extensionFolder
-        let manifest = "manifest.json"
-        if let current = try? Data(contentsOf: target.appendingPathComponent(manifest)),
-           let bundled = try? Data(contentsOf: source.appendingPathComponent(manifest)),
-           current == bundled,
-           files.contentsEqual(atPath: source.appendingPathComponent("background.js").path,
-                               andPath: target.appendingPathComponent("background.js").path),
-           files.contentsEqual(atPath: source.appendingPathComponent("page.js").path,
-                               andPath: target.appendingPathComponent("page.js").path) {
-            return nil
-        }
+        if extensionFolder(target, matches: source) { return nil }
         do {
             try files.createDirectory(at: AppModel.supportDirectory, withIntermediateDirectories: true)
+            // Copied next to the folder first and moved into place, so a
+            // copy that fails half way leaves the browser the extension it has.
+            let staging = target.deletingLastPathComponent()
+                .appendingPathComponent(target.lastPathComponent + ".new", isDirectory: true)
+            if files.fileExists(atPath: staging.path) { try files.removeItem(at: staging) }
+            try files.copyItem(at: source, to: staging)
             if files.fileExists(atPath: target.path) { try files.removeItem(at: target) }
-            try files.copyItem(at: source, to: target)
+            try files.moveItem(at: staging, to: target)
             return nil
         } catch {
             return error.localizedDescription
+        }
+    }
+
+    /// Whether the folder holds exactly the bundled extension: every file
+    /// with the same content, since a change to any one has to reach the
+    /// browser, and none that the bundle no longer has, since the browser
+    /// would go on loading it.
+    private static func extensionFolder(_ target: URL, matches source: URL) -> Bool {
+        let files = FileManager.default
+        guard let names = try? files.subpathsOfDirectory(atPath: source.path), !names.isEmpty else { return false }
+        // Not ours to judge: what Finder leaves behind (".DS_Store") and
+        // what the browser keeps for itself ("_metadata").
+        let installed = (try? files.subpathsOfDirectory(atPath: target.path)) ?? []
+        let leftovers = Set(installed).subtracting(names).filter { name in
+            !name.split(separator: "/").contains { $0.hasPrefix(".") } && !name.hasPrefix("_")
+        }
+        guard leftovers.isEmpty else { return false }
+        return names.allSatisfy { name in
+            let bundled = source.appendingPathComponent(name).path
+            var isDirectory: ObjCBool = false
+            guard files.fileExists(atPath: bundled, isDirectory: &isDirectory) else { return false }
+            if isDirectory.boolValue { return true }
+            return files.contentsEqual(atPath: bundled, andPath: target.appendingPathComponent(name).path)
         }
     }
 

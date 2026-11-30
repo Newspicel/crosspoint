@@ -109,16 +109,23 @@ public enum Resolver {
         let playable = Set(environment.outputs.map(\.uid))
         let listening = Set(environment.listeners.map(\.id))
 
-        func deviceRoutes(for source: EndpointID, kind: SourceKind) -> [RoutePlan] {
+        // `alias` is a second name the same source is stored under: the
+        // system microphone is also the device behind it.
+        func deviceRoutes(for source: EndpointID, kind: SourceKind, alias: EndpointID? = nil) -> [RoutePlan] {
             let settings = state.settings(for: source)
             guard !settings.muted else { return [] }
+            var stored = state.routes(for: source, kind: kind)
+            if let alias { stored.merge(state.routes(for: alias, kind: kind)) { max($0, $1) } }
             struct Target: Hashable {
                 var uid: String
                 var listener: EndpointID?
             }
             var gains: [Target: Double] = [:]
-            for (destination, routeGain) in state.routes(for: source, kind: kind) {
+            for (destination, routeGain) in stored {
                 let target: Target
+                // Volume and mute belong to the device, whichever way a
+                // route got there: by name or as the system output.
+                var settingsOfTarget = state.settings(forDestination: destination)
                 if destination.listenerKey != nil {
                     // An app only hears us while it records the virtual mic.
                     guard let mic = environment.virtualMic, listening.contains(destination) else { continue }
@@ -127,8 +134,8 @@ public enum Resolver {
                     let uid = destination == .primaryOutput ? plan.primaryOutputUID : destination.deviceUID
                     guard let uid, playable.contains(uid) else { continue }
                     target = Target(uid: uid, listener: nil)
+                    settingsOfTarget = state.settings(forDestination: .device(uid))
                 }
-                let settingsOfTarget = state.settings(forDestination: destination)
                 let gain = settingsOfTarget.muted ? 0 : settings.volume * routeGain * settingsOfTarget.volume
                 // The system output and an explicit pin can land on the same
                 // device; that is one connection, not double volume.
@@ -153,13 +160,16 @@ public enum Resolver {
 
         var inputSources: [(EndpointID, String?)] = [(.primaryInput, plan.primaryInputUID)]
         // The virtual mic is a way out, not a source: recording it back into
-        // the matrix would only loop our own mixes.
-        inputSources += environment.inputs.filter { !$0.isCrosspointBus }.map { (.device($0.uid), $0.uid) }
+        // the matrix would only loop our own mixes. The system microphone
+        // is already in the list: recording it a second time under its own
+        // name would put it into a mix twice.
+        inputSources += environment.inputs.filter { !$0.isCrosspointBus && $0.uid != plan.primaryInputUID }
+            .map { (.device($0.uid), $0.uid) }
         let recordable = Set(environment.inputs.map(\.uid))
         for (id, capture) in inputSources {
             guard let capture, recordable.contains(capture) else { continue }
             let settings = state.settings(for: id)
-            let routes = deviceRoutes(for: id, kind: .input)
+            let routes = deviceRoutes(for: id, kind: .input, alias: id == .primaryInput ? .device(capture) : nil)
             plan.sources.append(SourcePlan(
                 id: id, kind: .input, captureDeviceUID: capture, managed: !routes.isEmpty,
                 channelMode: settings.channelMode, routes: routes))
@@ -192,12 +202,15 @@ public enum Resolver {
 
 /// The platform side of the router. A port to another system implements
 /// this; everything above it stays the same.
-public protocol RoutingBackend: AnyObject {
-    var environment: Environment { get }
-    /// Called on the main thread whenever devices or apps change.
-    var onEnvironmentChanged: (() -> Void)? { get set }
+///
+/// What the panel reads belongs to the main actor; `apply` may be called
+/// from anywhere.
+public protocol RoutingBackend: AnyObject, Sendable {
+    @MainActor var environment: Environment { get }
+    /// Called whenever devices or apps change.
+    @MainActor var onEnvironmentChanged: (@MainActor () -> Void)? { get set }
     func apply(_ plan: RoutingPlan)
     /// Current peak level (0...1) of a source, for the meters.
-    func level(of source: EndpointID) -> Float
-    func level(ofDevice uid: String) -> Float
+    @MainActor func level(of source: EndpointID) -> Float
+    @MainActor func level(ofDevice uid: String) -> Float
 }

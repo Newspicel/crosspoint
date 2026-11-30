@@ -94,6 +94,39 @@ async function background() {
   check('leaving YouTube goes back to the separate gain at full volume', lastTabs()[0].volume === 1);
 }
 
+// ---- a worker that the browser started for a navigation ---------------------
+async function wokenByNavigation() {
+  // What the previous worker left behind: tab 7 was on YouTube and synced.
+  const store = { 'sync:7': { volume: 0.4, muted: false, playing: true } };
+  let port = null, onUpdated = null, timers = [];
+  const tabs = [{ id: 7, title: 'Elsewhere', url: 'https://example.com/', audible: true, mutedInfo: { muted: false } }];
+  const chrome = {
+    runtime: { id: 'ext', lastError: null, getManifest: () => ({ version: '0.1.2' }), reload() {},
+      connectNative: () => (port = { posted: [], msg: [], onMessage: { addListener: f => port.msg.push(f) },
+        onDisconnect: { addListener() {} }, postMessage: m => port.posted.push(m) }),
+      onMessage: { addListener() {} }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+    alarms: { create() {}, clear: async () => {}, onAlarm: { addListener() {} } },
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+               session: { get: async () => ({ ...store }), set: async o => Object.assign(store, o), remove: async k => { delete store[k]; } } },
+    tabs: { query: async () => tabs, update: async () => {}, sendMessage: async () => {},
+      onUpdated: { addListener: f => { onUpdated = f; } }, onRemoved: { addListener() {} }, onCreated: { addListener() {} }, onReplaced: { addListener() {} } },
+    scripting: { executeScript: async () => [] },
+  };
+  const ctx = { chrome, console, URL, Promise, Number, Math, JSON, Object, Map, Set, String, Boolean, Array, Date,
+    setTimeout: (f) => { timers.push(f); return timers.length; }, clearTimeout: id => { timers[id - 1] = null; } };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(dir, 'background.js'), 'utf8'), ctx);
+  // The event that woke the worker arrives before it has read its storage.
+  onUpdated(7, { url: 'https://example.com/' }, tabs[0]);
+  const settle = async () => { for (let round = 0; round < 6; round++) { await tick(); const due = timers; timers = []; due.forEach(f => f && f()); } await tick(); };
+  await settle();
+  port.msg.forEach(f => f({ type: 'hello' }));
+  await settle();
+  const last = [...port.posted].reverse().find(m => m.type === 'tabs');
+  check('a tab that left YouTube while the worker slept is no longer synced', !('sync:7' in store));
+  check('and the app shows it at full volume, not at the old player volume', last && last.tabs[0].volume === 1);
+}
+
 // ---- the script inside the page -------------------------------------------
 async function page() {
   const document = new EventTarget();
@@ -144,8 +177,53 @@ async function page() {
   check('on any other site the player is left alone', calls.length === 0);
 }
 
+// ---- the script between the page and the extension --------------------------
+async function relay() {
+  const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
+  const load = (hostname, { top = true, orphaned = false } = {}) => {
+    const document = new EventTarget(), window = new EventTarget();
+    window.top = top ? window : {};
+    const sent = [];
+    let attempts = 0;
+    const chrome = { runtime: { id: 'ext',
+      sendMessage: (m) => {
+        attempts++;
+        if (orphaned) throw new Error('Extension context invalidated.');
+        sent.push(m);
+        return Promise.resolve(m.type === 'crosspoint:getGain' ? { gain: 1 } : undefined);
+      },
+      onMessage: { addListener() {} } } };
+    const ctx = { document, window, location: { hostname }, chrome, CustomEvent, JSON, Math, Number, Promise };
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync(path.join(dir, 'relay.js'), 'utf8'), ctx);
+    const report = (volume) => document.dispatchEvent(
+      new CustomEvent(EVENT + '-page-volume', { detail: JSON.stringify({ volume, muted: false, playing: true }) }));
+    return { report, reports: () => sent.filter(m => m.type === 'crosspoint:pageVolume'), attempts: () => attempts };
+  };
+
+  let frame = load('www.youtube.com');
+  frame.report(0.3);
+  check("YouTube's own page gets its player volume passed on", frame.reports().length === 1 && frame.reports()[0].volume === 0.3);
+
+  frame = load('example.com');
+  frame.report(0.3);
+  check('any other site cannot wake the extension with made-up reports', frame.reports().length === 0);
+
+  frame = load('www.youtube.com', { top: false });
+  frame.report(0.3);
+  check('nor can a frame embedded in another page', frame.reports().length === 0);
+
+  frame = load('www.youtube.com', { orphaned: true });
+  const afterStart = frame.attempts();
+  frame.report(0.3);
+  frame.report(0.5);
+  check('a copy left behind by a reloaded extension stops listening', frame.attempts() === afterStart);
+}
+
 (async () => {
   await background();
+  await relay();
+  await wokenByNavigation();
   await page();
   console.log(failed === 0 ? 'ALL PASS' : failed + ' FAILED');
   process.exit(failed ? 1 : 0);

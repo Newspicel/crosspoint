@@ -491,6 +491,12 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
 // Slots shared by sources and sinks.
 // ---------------------------------------------------------------------------
 
+// Taking a route away is a store on the control thread followed by a load
+// of the cycle counter (cp_io_wait_cycle); an audio cycle is a store to that
+// counter followed by a load of the slot. Each side has to see the other's
+// store, which only sequentially consistent accesses promise: with weaker
+// ones both may read the old value, and a route could be destroyed under a
+// cycle that still holds it.
 typedef _Atomic(cp_route *) route_slot;
 
 static int slots_attach(route_slot *slots, cp_route *route) {
@@ -509,7 +515,7 @@ static int slots_attach(route_slot *slots, cp_route *route) {
 static void slots_detach(route_slot *slots, cp_route *route) {
     for (int i = 0; i < CP_MAX_ROUTES; i++) {
         if (atomic_load_explicit(&slots[i], memory_order_relaxed) == route) {
-            atomic_store_explicit(&slots[i], NULL, memory_order_release);
+            atomic_store_explicit(&slots[i], NULL, memory_order_seq_cst);
         }
     }
 }
@@ -581,7 +587,7 @@ void cp_source_write(cp_source *source, const float *left, size_t left_stride,
         raise_peak(&source->peak, peak);
 
         for (int slot = 0; slot < CP_MAX_ROUTES; slot++) {
-            cp_route *route = atomic_load_explicit(&source->routes[slot], memory_order_acquire);
+            cp_route *route = atomic_load_explicit(&source->routes[slot], memory_order_seq_cst);
             if (route) route_write(route, scratch, count);
         }
         left += (size_t)count * left_stride;
@@ -633,7 +639,7 @@ void cp_sink_render(cp_sink *sink, float *left, size_t left_stride,
         memset(mix, 0, (size_t)count * 2 * sizeof(float));
 
         for (int slot = 0; slot < CP_MAX_ROUTES; slot++) {
-            cp_route *route = atomic_load_explicit(&sink->routes[slot], memory_order_acquire);
+            cp_route *route = atomic_load_explicit(&sink->routes[slot], memory_order_seq_cst);
             if (!route) continue;
             route_read(route, scratch, count);
 

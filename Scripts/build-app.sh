@@ -18,7 +18,7 @@ APP="build/Crosspoint.app"
 IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" ]]; then
     IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | awk '/Apple Development/ { print $2; exit }')"
+        | awk '/Apple Development/ { print $2; exit }' || true)"
 fi
 IDENTITY="${IDENTITY:--}"
 
@@ -46,7 +46,8 @@ fi
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> Signing with ${IDENTITY/#-/ad-hoc signature}"
-codesign --force --sign "$IDENTITY" --timestamp=none "$APP/Contents/Resources/CrosspointDriver.driver"
+codesign --force --sign "$IDENTITY" --timestamp=none --options runtime \
+    "$APP/Contents/Resources/CrosspointDriver.driver"
 codesign --force --sign "$IDENTITY" --timestamp=none --options runtime "$APP/Contents/MacOS/CrosspointBridge"
 codesign --force --sign "$IDENTITY" --timestamp=none --options runtime \
     --entitlements Resources/Crosspoint.entitlements "$APP"
