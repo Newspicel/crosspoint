@@ -25,7 +25,10 @@ enum Snapshot {
             DeviceInfo(uid: "phone", name: "iPhone Microphone", kind: .other, inputChannels: 1),
         ]
         environment.buses = [
-            VirtualBus(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0", name: "Crosspoint Mic"),
+            VirtualBus(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0", name: "Crosspoint Mic",
+                       listeners: [BusListener(
+                           name: "Discord",
+                           iconPath: NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord")?.path)]),
             VirtualBus(feedUID: "CrosspointFeed:1", microphoneUID: "CrosspointMic:1", name: "Crosspoint Mic 2"),
         ]
         environment.defaultOutputUID = "airpods"
@@ -39,20 +42,25 @@ enum Snapshot {
 
         var state = RoutingState()
         state.outputPriority = ["airpods", "scarlett", "speakers", "display"]
-        state.inputPriority = ["scarlett", "mic", "CrosspointMic:0", "phone"]
+        state.inputPriority = ["scarlett", "mic", "phone"]
         state.setEnabled(false, uid: "display", input: false)
         state.setEnabled(false, uid: "phone", input: true)
         if silentMicrophone {
+            // Also a narrow matrix, where the warning has to wrap the most.
             environment.defaultInputUID = "CrosspointMic:0"
-            state.enforceDefaultInput = true
+            state.virtualMicIsSystemInput = true
+            environment.outputs.removeAll { $0.uid == "scarlett" }
+            state.setEnabled(false, uid: "display", input: false)
         } else {
             state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
             state.toggleRoute(from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
             state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
         }
-        state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("scarlett"))
-        state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("usb-dac"))
-        state.updateDestination(.device("usb-dac")) { $0.lastKnownName = "USB DAC" }
+        if !silentMicrophone {
+            state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("scarlett"))
+            state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("usb-dac"))
+            state.updateDestination(.device("usb-dac")) { $0.lastKnownName = "USB DAC" }
+        }
         state.updateSource(.app("com.spotify.client")) { $0.volume = 0.6 }
         state.updateSource(.app("com.hnc.Discord")) { $0.volume = 1.2 }
 
@@ -81,6 +89,28 @@ enum Snapshot {
             mode: .noiseCancellation, availableModes: [.off, .transparency, .adaptive, .noiseCancellation],
             batteryLeft: 82, batteryRight: 79, batteryCase: 64, batterySingle: nil)
         return model
+    }
+
+    /// Checks that the size the content reports to the panel is the size
+    /// SwiftUI computes for it. The live panel is a window of the wrong size
+    /// until the content reports in, so this hosts the content the same way:
+    /// in a window that is too small, with nothing but the report to go by.
+    /// It does not catch text that wraps taller than it was measured; the
+    /// rendered snapshots are the check for that.
+    static func measure(silentMicrophone: Bool) -> (reported: CGSize, needed: CGSize) {
+        var reported = CGSize.zero
+        let model = sampleModel(silentMicrophone: silentMicrophone)
+        let live = NSHostingView(rootView: PanelRootView(model: model, close: {}, quit: {},
+                                                         onSizeChange: { reported = $0 }))
+        live.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = live
+        live.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+
+        let reference = NSHostingView(rootView: PanelRootView(model: model, close: {}, quit: {}))
+        return (reported, reference.fittingSize)
     }
 
     static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,

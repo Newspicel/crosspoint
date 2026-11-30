@@ -19,7 +19,7 @@ struct SettingsView: View {
                 priority(title: "Outputs", devices: model.outputPriority, input: false,
                          note: "Pins on the system output follow macOS when it moves to another device. With \"Keep system output on the priority list\" on, that is always the first connected device here. Drag to reorder. A switched-off output is hidden, never played to, and the system output is moved off it.")
                 priority(title: "Microphones", devices: model.inputPriority, input: true,
-                         note: "The system input works the same way. A switched-off microphone is hidden, never recorded, never becomes the system input, and stays closed to other apps while Crosspoint runs. Put a Crosspoint Mic on top and keep the system input on the list to make apps set to \"Default\" record your mix.")
+                         note: "The system input works the same way. A switched-off microphone is hidden, never recorded, never becomes the system input, and stays closed to other apps while Crosspoint runs.")
                 virtualMicrophones
                 browserTabs
                 permissions
@@ -100,6 +100,13 @@ struct SettingsView: View {
                     }
                     .disabled(SystemIntegration.bundledDriver == nil)
                 }
+            }
+            if model.hasVirtualMicrophones {
+                RowDivider()
+                ToggleRow(title: "Use Crosspoint Mic as the system input",
+                          detail: "Apps set to \"Default\" then record what you pin to it, with no change in the app. Your own microphone is pinned to it when you turn this on.",
+                          isOn: Binding(get: { model.virtualMicIsSystemInput },
+                                        set: { model.setVirtualMicIsSystemInput($0) }))
             }
         }
     }
@@ -285,12 +292,6 @@ private struct PriorityRow: View {
                 .lineLimit(1)
                 .strikethrough(!enabled, color: .secondary)
                 .foregroundStyle(enabled ? .primary : .secondary)
-            if device.isCrosspointBus {
-                Text("virtual, carries what you pin to it")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
             if !available {
                 Text("not connected")
                     .font(.system(size: 10.5))

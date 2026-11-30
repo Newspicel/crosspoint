@@ -53,6 +53,19 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
     exit(0)
 }
 
+if arguments.contains("--measure") {
+    // Prints the panel size the content reports and the size it needs.
+    MainActor.assumeIsolated {
+        for silent in [false, true] {
+            let result = Snapshot.measure(silentMicrophone: silent)
+            print(silent ? "with warning:   " : "without warning:",
+                  "reported \(Int(result.reported.width))x\(Int(result.reported.height)),",
+                  "needed \(Int(result.needed.width))x\(Int(result.needed.height))")
+        }
+    }
+    exit(0)
+}
+
 if arguments.contains("--diagnose") {
     print(AudioEngine.diagnosticReport())
     exit(0)

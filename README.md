@@ -8,7 +8,8 @@ every output is a column, and a click on a crosspoint connects them.
 - Send any app or microphone to any number of outputs at once.
 - Volume and mute per app, with real names and icons (Minecraft, not `java`).
 - Virtual microphones that every app can record from, so you can send game
-  sound, music or a mix into Discord, OBS or a call.
+  sound, music or a mix into Discord, OBS or a call. The column is named
+  after the app that is listening, so a pin reads "TeamSpeak to Discord".
 - Pins on the system output follow macOS: when your headphones run out of
   battery, sound moves to the next device and comes back when they return.
   A pin on any other device stays on that device.

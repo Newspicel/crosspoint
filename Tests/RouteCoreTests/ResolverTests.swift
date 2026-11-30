@@ -154,21 +154,40 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func enforcementAsksForDefaultOnlyWhenItDiffers() {
         var state = RoutingState()
         state.outputPriority = ["focusrite", "speakers"]
-        state.inputPriority = ["CrosspointMic:0", "builtin-mic"]
+        state.inputPriority = ["airpods", "builtin-mic"]
         #expect(Resolver.resolve(state: state, environment: environment()).desiredDefaultOutputUID == nil)
 
         state.enforceDefaultOutput = true
         state.enforceDefaultInput = true
         var resolved = Resolver.resolve(state: state, environment: environment())
         #expect(resolved.desiredDefaultOutputUID == "focusrite")
-        #expect(resolved.desiredDefaultInputUID == "CrosspointMic:0")
+        #expect(resolved.desiredDefaultInputUID == "airpods")
 
         var world = environment()
         world.defaultOutputUID = "focusrite"
-        world.defaultInputUID = "CrosspointMic:0"
+        world.defaultInputUID = "airpods"
         resolved = Resolver.resolve(state: state, environment: world)
         #expect(resolved.desiredDefaultOutputUID == nil)
         #expect(resolved.desiredDefaultInputUID == nil)
+    }
+
+    @Test func aVirtualMicOnlyBecomesTheSystemInputThroughItsOwnSwitch() {
+        var state = RoutingState()
+        // Even if an old document still lists it, the list never picks it.
+        state.inputPriority = ["CrosspointMic:0", "builtin-mic", "airpods"]
+        state.enforceDefaultInput = true
+        var world = environment()
+        world.defaultInputUID = "airpods"
+        #expect(Resolver.resolve(state: state, environment: world).desiredDefaultInputUID == "builtin-mic")
+
+        state.virtualMicIsSystemInput = true
+        let resolved = Resolver.resolve(state: state, environment: world)
+        #expect(resolved.desiredDefaultInputUID == "CrosspointMic:0")
+        // The row that follows the system input is still a real microphone.
+        #expect(resolved.primaryInputUID == "builtin-mic")
+
+        world.defaultInputUID = "CrosspointMic:0"
+        #expect(Resolver.resolve(state: state, environment: world).desiredDefaultInputUID == nil)
     }
 
     @Test func destinationVolumeAndMuteScaleRoutes() {
@@ -293,6 +312,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(state.settings(for: .app("x")).volume == 0.5)
         #expect(state.disabledOutputs.isEmpty && state.disabledInputs.isEmpty)
         #expect(state.blockDisabledDevices)
+        #expect(!state.showIdleVirtualMics)
     }
 }
 

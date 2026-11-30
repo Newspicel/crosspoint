@@ -26,7 +26,7 @@ enum SetupStep: Int, CaseIterable {
         case .devices:
             "Drag them into the order you prefer and switch off the ones you never want, like a monitor's speakers or a microphone no app should ever hear. A switched-off device is closed to every other app as well."
         case .virtualMic:
-            "The Crosspoint Mic is a microphone that carries whatever you pin to it. Pick it as the input in Discord, OBS or a call, and the other side hears your game, your music, or both."
+            "The Crosspoint Mic is a microphone that carries whatever you pin to it. Pick it as the input in Discord, OBS or a call, and the other side hears your game, your music, or both. In the matrix the app then gets its own column."
         case .browsers:
             "With a small extension, every tab that plays sound gets its own volume and mute under the browser's row. Browsers only let you add an extension by hand, so this takes two moves of yours."
         case .done:

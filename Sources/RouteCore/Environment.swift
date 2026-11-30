@@ -35,19 +35,38 @@ public struct DeviceInfo: Equatable, Sendable, Identifiable {
     }
 }
 
+/// An app that is recording from a virtual microphone right now.
+public struct BusListener: Equatable, Sendable, Identifiable {
+    public var name: String
+    /// Path to the app bundle or an icon file, for display.
+    public var iconPath: String?
+
+    public var id: String { name }
+
+    public init(name: String, iconPath: String? = nil) {
+        self.name = name
+        self.iconPath = iconPath
+    }
+}
+
 /// A virtual microphone provided by the driver: we write into `feedUID`,
 /// other apps record from `microphoneUID`.
 public struct VirtualBus: Equatable, Sendable, Identifiable {
     public var feedUID: String
     public var microphoneUID: String
     public var name: String
+    /// Who hears what is pinned to this bus. An app cannot be sent sound
+    /// directly; it only ever records an input device. Knowing which apps
+    /// record this one is what lets the matrix say "to Discord".
+    public var listeners: [BusListener]
 
     public var id: String { feedUID }
 
-    public init(feedUID: String, microphoneUID: String, name: String) {
+    public init(feedUID: String, microphoneUID: String, name: String, listeners: [BusListener] = []) {
         self.feedUID = feedUID
         self.microphoneUID = microphoneUID
         self.name = name
+        self.listeners = listeners
     }
 }
 

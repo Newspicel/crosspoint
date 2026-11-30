@@ -23,6 +23,8 @@ enum Layout {
     static let columnFoot: CGFloat = 46
     /// The header is never shorter than the corner's own controls need.
     static let minimumHeader: CGFloat = 96
+    /// The "+" after the last column.
+    static let addButton: CGFloat = 32
 }
 
 extension Animation {

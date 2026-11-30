@@ -35,7 +35,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var metering = false
     private var meterTimer: DispatchSourceTimer?
     private var systemListeners: [PropertyListener] = []
-    private var processListeners: [AudioObjectID: PropertyListener] = [:]
+    private var processListeners: [AudioObjectID: [PropertyListener]] = [:]
     private var rateListeners: [AudioObjectID: PropertyListener] = [:]
     private var volumeListeners: [AudioObjectID: [PropertyListener]] = [:]
     /// Switched-off devices we hold exclusively, by UID.
@@ -156,7 +156,13 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         for device in devices.inputs {
             lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.inputChannels) ch, \(Int(device.sampleRate)) Hz")
         }
-        lines.append("Virtual microphones: \(devices.buses.isEmpty ? "driver not loaded" : devices.buses.map(\.name).joined(separator: ", "))")
+        if devices.buses.isEmpty {
+            lines.append("Virtual microphones: driver not loaded")
+        }
+        for bus in devices.buses {
+            let listeners = AudioObjectID.device(forUID: bus.microphoneUID).map { catalog.recorders(of: $0) } ?? []
+            lines.append("Virtual microphone \(bus.name): \(listeners.isEmpty ? "nobody is recording it" : "recorded by " + listeners.map(\.name).joined(separator: ", "))")
+        }
         lines.append("Audio processes (\(ProcessCatalog.processObjects().count) known to the system):")
         for app in catalog.everything() {
             lines.append("  \(app.isPlaying ? "▶" : " ") \(app.name)  <\(app.id.rawValue)>  pids \(app.pids)")
@@ -186,7 +192,13 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         var environment = Environment()
         environment.outputs = devices.outputs
         environment.inputs = devices.inputs
-        environment.buses = devices.buses
+        environment.buses = devices.buses.map { bus in
+            var bus = bus
+            if let microphone = AudioObjectID.device(forUID: bus.microphoneUID) {
+                bus.listeners = processes.recorders(of: microphone)
+            }
+            return bus
+        }
         environment.defaultOutputUID = devices.defaultOutputUID
         environment.defaultInputUID = devices.defaultInputUID
         environment.apps = currentApps.map { AppDescriptor(id: $0.id, name: $0.name, isPlaying: $0.isPlaying) }
@@ -219,10 +231,14 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private func watchProcesses() {
         let objects = Set(ProcessCatalog.processObjects())
         processListeners = processListeners.filter { objects.contains($0.key) }
+        // Output for the rows, input to know who is listening on a virtual mic.
         for object in objects where processListeners[object] == nil {
-            processListeners[object] = PropertyListener(
-                object: object, selector: kAudioProcessPropertyIsRunningOutput, queue: queue
-            ) { [weak self] in self?.scheduleRefresh() }
+            processListeners[object] = [kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyIsRunningInput,
+                                        kAudioProcessPropertyDevices].compactMap { selector in
+                PropertyListener(object: object, selector: selector, queue: queue) { [weak self] in
+                    self?.scheduleRefresh()
+                }
+            }
         }
     }
 

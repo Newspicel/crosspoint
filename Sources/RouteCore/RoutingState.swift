@@ -87,6 +87,16 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// exclusively. This is what stops Bluetooth headphones from dropping
     /// into their low-quality call mode when some app opens their microphone.
     public var blockDisabledDevices = true
+    /// Show virtual microphones as columns even while no app records them
+    /// and nothing is pinned to them. Off by default: an unused virtual mic
+    /// is plumbing, and the column appears by itself, named after the app,
+    /// once an app starts listening.
+    public var showIdleVirtualMics = false
+    /// Make the first virtual microphone the macOS input, so apps set to
+    /// "Default" record the mix. Virtual mics are not part of the microphone
+    /// priority list; this switch is the only way they become the system
+    /// input.
+    public var virtualMicIsSystemInput = false
 
     public init() {}
 
@@ -101,6 +111,8 @@ public struct RoutingState: Codable, Equatable, Sendable {
         disabledOutputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledOutputs) ?? []
         disabledInputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledInputs) ?? []
         blockDisabledDevices = try values.decodeIfPresent(Bool.self, forKey: .blockDisabledDevices) ?? true
+        showIdleVirtualMics = try values.decodeIfPresent(Bool.self, forKey: .showIdleVirtualMics) ?? false
+        virtualMicIsSystemInput = try values.decodeIfPresent(Bool.self, forKey: .virtualMicIsSystemInput) ?? false
     }
 
     public func isEnabled(_ uid: String, input: Bool) -> Bool {

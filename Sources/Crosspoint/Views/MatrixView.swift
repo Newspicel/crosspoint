@@ -43,6 +43,7 @@ private struct Wire: Identifiable, Equatable {
 struct MatrixView: View {
     @Bindable var model: AppModel
     var openSettings: () -> Void
+    var openSetup: () -> Void = {}
     @State private var hover = Hover()
 
     private var items: [MatrixItem] {
@@ -75,7 +76,20 @@ struct MatrixView: View {
     /// How tall the header has to be and how far the names reach past the
     /// last column, worked out from the names themselves. Short names give a
     /// compact panel; nothing is reserved for names that are not there.
-    private func headerMetrics(_ columns: [DestinationColumn]) -> (height: CGFloat, overhang: CGFloat) {
+    /// The full width of the matrix for these columns. Things laid out next
+    /// to it (the notices) take this width, so their text wraps where the
+    /// panel will really end.
+    static func width(for columns: [DestinationColumn]) -> CGFloat {
+        8 + Layout.sourceWidth + CGFloat(columns.count) * Layout.cell + trailingSpace(columns)
+    }
+
+    /// Room to the right of the last column: what the angled names reach
+    /// into, and at least enough for the "add an app" button.
+    static func trailingSpace(_ columns: [DestinationColumn]) -> CGFloat {
+        max(headerMetrics(columns).overhang, Layout.addButton + 8)
+    }
+
+    static func headerMetrics(_ columns: [DestinationColumn]) -> (height: CGFloat, overhang: CGFloat) {
         let angle = Layout.labelAngle * .pi / 180
         let font = NSFont.systemFont(ofSize: 12, weight: .medium)
         var rise: CGFloat = 0
@@ -97,7 +111,7 @@ struct MatrixView: View {
         let items = items
         let columns = model.columns
         let wires = wires(items: items, columns: columns)
-        let header = headerMetrics(columns)
+        let header = Self.headerMetrics(columns)
 
         HStack(alignment: .top, spacing: 0) {
             // Sources.
@@ -138,6 +152,8 @@ struct MatrixView: View {
                             DestinationHeader(model: model, column: column, height: header.height,
                                               highlighted: hover.column == column.id)
                         }
+                        AddAppButton(model: model, openSetup: openSetup)
+                            .padding(.bottom, 13)
                     }
                     .frame(height: header.height)
 
@@ -160,9 +176,9 @@ struct MatrixView: View {
                         }
                     }
                 }
-                .padding(.trailing, header.overhang)
+                .padding(.trailing, Self.trailingSpace(columns) - Layout.addButton)
             }
-            .frame(maxWidth: CGFloat(columns.count) * Layout.cell + header.overhang)
+            .frame(maxWidth: CGFloat(columns.count) * Layout.cell + Self.trailingSpace(columns))
         }
         .padding(.leading, 8)
         .padding(.bottom, 8)
@@ -447,6 +463,66 @@ private struct TabIcon: View {
     }
 }
 
+// MARK: - Sending into an app
+
+/// The "+" after the last column. An app cannot be handed sound directly;
+/// this explains the one way in, and is where unused virtual mics can be
+/// brought back as columns.
+private struct AddAppButton: View {
+    @Bindable var model: AppModel
+    var openSetup: () -> Void
+    @State private var showing = false
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            showing.toggle()
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(hovering || showing ? .primary : .tertiary)
+                .frame(width: Layout.addButton - 8, height: Layout.addButton - 8)
+                .background(Circle().fill(hovering || showing ? Color.hoverFill : .clear))
+                .overlay(Circle().strokeBorder(Color.line, lineWidth: 1))
+                .frame(width: Layout.addButton, height: Layout.addButton)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering = $0 }
+        .help("Send sound into an app")
+        .popover(isPresented: $showing, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Send sound into an app")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                if model.hasVirtualMicrophones {
+                    Text("In the app, choose Crosspoint Mic as its microphone. In Discord that is Voice & Video, Input Device.")
+                    Text("While the app is recording, it shows up here as a column with its own name. Whatever you pin to that column is what the other side hears.")
+                    Toggle("Always show unused virtual mics", isOn: Binding(
+                        get: { model.state.showIdleVirtualMics },
+                        set: { model.setShowIdleVirtualMics($0) }))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .padding(.top, 2)
+                } else {
+                    Text("This needs the Crosspoint Mic driver, a microphone that carries whatever you pin to it. Apps record from it like from any other microphone.")
+                    Button("Open the setup guide") {
+                        showing = false
+                        openSetup()
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(14)
+            .frame(width: 280)
+        }
+    }
+}
+
 // MARK: - Destination header
 
 private struct DestinationHeader: View {
@@ -488,11 +564,19 @@ private struct DestinationHeader: View {
                         .offset(x: Layout.cell / 2 + 5, y: -2)
                     }
 
-                Image(systemName: muted ? "speaker.slash.fill" : column.symbol)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(muted ? AnyShapeStyle(.red) : AnyShapeStyle(lit ? .primary : .secondary))
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(height: 18)
+                if !muted, let icon = IconProvider.icon(path: column.iconPath) {
+                    // The app that listens on this virtual mic.
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 18, height: 18)
+                } else {
+                    Image(systemName: muted ? "speaker.slash.fill" : column.symbol)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(muted ? AnyShapeStyle(.red) : AnyShapeStyle(lit ? .primary : .secondary))
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(height: 18)
+                }
 
                 DestinationMeter(model: model, column: column)
                     .padding(.bottom, 6)

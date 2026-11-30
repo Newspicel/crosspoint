@@ -21,23 +21,33 @@ struct PanelRootView: View {
         VStack(alignment: .leading, spacing: 0) {
             switch page {
             case .matrix:
+                // Notices sit under the matrix. Above it they would push the
+                // header down and leave a gap between themselves and the
+                // column names.
+                let width = MatrixView.width(for: model.columns)
                 VStack(alignment: .leading, spacing: 0) {
-                    if model.capturePermission == .notDetermined || model.capturePermission == .denied {
-                        PermissionNotice(model: model)
-                            .padding([.horizontal, .top], 10)
-                    }
-                    if let bus = model.silentSystemMicrophone {
-                        SilentMicrophoneNotice(model: model, bus: bus)
-                            .padding([.horizontal, .top], 10)
-                    }
-                    if model.microphonePermission == .denied, model.plan.sources.contains(where: { $0.kind == .input && !$0.routes.isEmpty }) {
-                        MicrophoneDeniedNotice()
-                            .padding([.horizontal, .top], 10)
-                    }
                     ScrollView(.vertical, showsIndicators: false) {
-                        MatrixView(model: model) { page = .settings }
+                        MatrixView(model: model, openSettings: { page = .settings }, openSetup: openSetup)
                     }
                     .frame(maxHeight: 660)
+
+                    VStack(spacing: 6) {
+                        if model.capturePermission == .notDetermined || model.capturePermission == .denied {
+                            PermissionNotice(model: model)
+                        }
+                        if let bus = model.silentSystemMicrophone {
+                            SilentMicrophoneNotice(model: model, bus: bus)
+                        }
+                        if model.microphonePermission == .denied,
+                           model.plan.sources.contains(where: { $0.kind == .input && !$0.routes.isEmpty }) {
+                            MicrophoneDeniedNotice()
+                        }
+                    }
+                    // A fixed width, so the height is measured with the text
+                    // wrapped the way it will be shown.
+                    .frame(width: width - 20)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
                 }
             case .settings:
                 VStack(alignment: .leading, spacing: 0) {
@@ -70,20 +80,10 @@ private struct PermissionNotice: View {
     var model: AppModel
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Crosspoint can't hear your apps yet")
-                    .font(.system(size: 12, weight: .medium))
-                Text(model.capturePermission == .denied
-                     ? "Turn on System Audio Recording for Crosspoint in Privacy & Security."
-                     : "Allow audio capture to change app volume and routing.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 12)
+        Notice(title: "Crosspoint can't hear your apps yet",
+               detail: model.capturePermission == .denied
+                   ? "Turn on System Audio Recording for Crosspoint in Privacy & Security."
+                   : "Allow audio capture to change app volume and routing.") {
             if model.capturePermission == .denied {
                 Button("Open Privacy Settings") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
@@ -97,9 +97,6 @@ private struct PermissionNotice: View {
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.hoverFill))
     }
 }
 
@@ -132,6 +129,8 @@ private struct MicrophoneDeniedNotice: View {
     }
 }
 
+/// A warning with one action. It fills the width it is given and grows
+/// downwards as its text wraps.
 private struct Notice<Action: View>: View {
     var title: String
     var detail: String
@@ -151,9 +150,8 @@ private struct Notice<Action: View>: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: 300, alignment: .leading)
-            Spacer(minLength: 12)
-            action
+            .frame(maxWidth: .infinity, alignment: .leading)
+            action.fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

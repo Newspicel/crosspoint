@@ -154,11 +154,15 @@ public enum Resolver {
             plan.desiredDefaultOutputUID = uid
         }
         let inputIsOff = systemInput.map { !state.isEnabled($0, input: true) } ?? false
-        if state.enforceDefaultInput || inputIsOff {
-            // Unlike "Primary Mic", the system default may be a virtual mic:
-            // that is how apps left on "Default" pick up the mix.
-            let uid = pick(priority: state.inputPriority,
-                           available: environment.inputs.map(\.uid),
+        let real = environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid)
+        let inputUIDs = Set(environment.inputs.map(\.uid))
+        if state.virtualMicIsSystemInput,
+           let bus = environment.buses.first(where: { inputUIDs.contains($0.microphoneUID) }) {
+            // Apps left on "Default" record the mix. The real microphone is
+            // still found through the list and pinned into it.
+            if bus.microphoneUID != systemInput { plan.desiredDefaultInputUID = bus.microphoneUID }
+        } else if state.enforceDefaultInput || inputIsOff {
+            let uid = pick(priority: state.inputPriority, available: real,
                            fallback: inputIsOff ? nil : systemInput)
             if let uid, uid != systemInput {
                 plan.desiredDefaultInputUID = uid
