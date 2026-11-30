@@ -12,7 +12,9 @@ final class MatrixPanel: NSPanel {
         level = .statusBar
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = true
+        // macOS would draw this shadow as a square rectangle around the
+        // rounded glass. `PanelContainerView` draws a rounded one instead.
+        hasShadow = false
         hidesOnDeactivate = false
         isMovableByWindowBackground = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -20,6 +22,78 @@ final class MatrixPanel: NSPanel {
     }
 
     override var canBecomeKey: Bool { true }
+}
+
+/// The panel's content view: the glass, inset from the window edge, with a
+/// soft shadow in the shape of the glass drawn in the margin around it.
+final class PanelContainerView: NSView {
+    /// Room around the glass for the shadow.
+    static let margin: CGFloat = 32
+
+    let glass = NSGlassEffectView()
+    /// A click in the shadow margin counts as a click outside the panel.
+    var onOutsideClick: (() -> Void)?
+
+    private let shadowLayer = CALayer()
+    private let shadowMask = CAShapeLayer()
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = 0.3
+        shadowLayer.shadowRadius = 18
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -7)
+        shadowMask.fillRule = .evenOdd
+        shadowLayer.mask = shadowMask
+        layer?.addSublayer(shadowLayer)
+        glass.cornerRadius = Layout.corner
+        addSubview(glass)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private var glassFrame: NSRect { bounds.insetBy(dx: Self.margin, dy: Self.margin) }
+
+    // The panel is resized by setting the window frame, which does not run a
+    // layout pass by itself, so the glass is placed on every size change.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        arrange()
+    }
+
+    override func layout() {
+        super.layout()
+        arrange()
+    }
+
+    private func arrange() {
+        glass.frame = glassFrame
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let shape = CGPath(roundedRect: glassFrame, cornerWidth: Layout.corner, cornerHeight: Layout.corner,
+                           transform: nil)
+        shadowLayer.frame = bounds
+        shadowLayer.shadowPath = shape
+        // Only the part outside the glass: under it the shadow would darken
+        // the glass itself.
+        let outside = CGMutablePath()
+        outside.addRect(bounds)
+        outside.addPath(shape)
+        shadowMask.frame = bounds
+        shadowMask.path = outside
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return glassFrame.contains(local) ? super.hitTest(point) : self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onOutsideClick?()
+    }
 }
 
 @MainActor
@@ -75,14 +149,17 @@ final class StatusItemController: NSObject {
 
         // Liquid glass behind the content. A little of the window colour is
         // mixed in so text stays readable over a busy desktop in both modes.
-        let glass = NSGlassEffectView()
-        glass.cornerRadius = Layout.corner
-        glass.tintColor = NSColor(name: nil) { appearance in
+        let container = PanelContainerView()
+        container.glass.tintColor = NSColor(name: nil) { appearance in
             let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             return dark ? NSColor(white: 0.08, alpha: 0.5) : NSColor(white: 1, alpha: 0.55)
         }
-        glass.contentView = hosting
-        panel.contentView = glass
+        container.glass.contentView = hosting
+        container.onOutsideClick = { [weak self] in
+            guard let self, !self.model.isPinned else { return }
+            self.hide()
+        }
+        panel.contentView = container
         panel.delegate = self
         // Measure the content once now, so the first open already knows its size.
         hosting.layoutSubtreeIfNeeded()
@@ -236,12 +313,12 @@ final class StatusItemController: NSObject {
         size.height = min(size.height, anchor.top - anchor.bounds.minY - 8)
         var x = anchor.x - size.width / 2
         x = min(max(x, anchor.bounds.minX + 8), anchor.bounds.maxX - size.width - 8)
-        let frame = NSRect(x: x.rounded(), y: (anchor.top - size.height).rounded(),
-                           width: size.width.rounded(), height: size.height.rounded())
+        // The window is larger than the glass by the shadow margin all round.
+        let margin = PanelContainerView.margin
+        let frame = NSRect(x: x.rounded() - margin, y: (anchor.top - size.height).rounded() - margin,
+                           width: size.width.rounded() + 2 * margin, height: size.height.rounded() + 2 * margin)
         if frame != panel.frame {
             panel.setFrame(frame, display: true)
-            // The shadow follows the window's shape; recompute it for the new size.
-            panel.invalidateShadow()
         }
     }
 }

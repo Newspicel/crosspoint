@@ -67,26 +67,62 @@ public enum MicrophonePermission {
     }
 }
 
-/// The system's microphone mode for this app (Standard, Voice Isolation,
-/// Wide Spectrum).
+/// The microphone mode macOS applies to an app's recording: Standard,
+/// Voice Isolation or Wide Spectrum. macOS keeps one choice per app.
 ///
-/// macOS keeps this choice per app and only lets the user change it, in
-/// its own picker. An app can read it and can ask for that picker to be
-/// shown; it cannot set the mode itself.
-public enum MicrophoneMode {
-    /// The mode the user picked for Crosspoint.
-    public static var title: String {
-        switch AVCaptureDevice.preferredMicrophoneMode {
+/// The public interface only lets an app read its own mode and open the
+/// system picker. Reading and setting it for any app goes through the
+/// functions Control Center itself uses, looked up at run time; if a future
+/// macOS drops them, the controls simply do not appear.
+public enum MicrophoneMode: Int, Sendable, CaseIterable {
+    case standard = 0
+    case wideSpectrum = 1
+    case voiceIsolation = 2
+
+    public var title: String {
+        switch self {
         case .standard: "Standard"
         case .wideSpectrum: "Wide Spectrum"
         case .voiceIsolation: "Voice Isolation"
-        @unknown default: "Unknown"
         }
     }
 
-    /// Opens the system's own picker, the one behind the microphone icon in
-    /// the menu bar.
-    public static func showPicker() {
-        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    private typealias GetMode = @convention(c) (CFString) -> Int
+    private typealias GetModes = @convention(c) (CFString) -> Unmanaged<CFArray>?
+    // Mode first, then the app: the other way round crashes.
+    private typealias SetMode = @convention(c) (Int, CFString) -> Void
+
+    private static let library = dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW)
+
+    private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
+        guard let library, let pointer = dlsym(library, name) else { return nil }
+        return unsafeBitCast(pointer, to: T.self)
+    }
+
+    private static let getter = symbol("AVControlCenterMicrophoneModesModuleGetMicrophoneModeForBundleID", as: GetMode.self)
+    private static let supportedGetter = symbol("AVControlCenterMicrophoneModesModuleGetSupportedMicrophoneModesForBundleID", as: GetModes.self)
+    private static let setter = symbol("AVControlCenterMicrophoneModesModuleSetMicrophoneModeForBundleID", as: SetMode.self)
+
+    /// Whether the mode can be read and changed on this macOS.
+    public static var isAvailable: Bool { getter != nil && supportedGetter != nil && setter != nil }
+
+    /// Crosspoint's own bundle identifier, for its own recording.
+    public static var ownBundleID: String { Bundle.main.bundleIdentifier ?? "app.crosspoint.Crosspoint" }
+
+    /// The modes an app can use. Empty when unknown.
+    public static func supported(for bundleID: String) -> [MicrophoneMode] {
+        guard let supportedGetter,
+              let values = supportedGetter(bundleID as CFString)?.takeUnretainedValue() as? [NSNumber]
+        else { return [] }
+        return values.compactMap { MicrophoneMode(rawValue: $0.intValue) }.sorted { $0.rawValue < $1.rawValue }
+    }
+
+    public static func current(for bundleID: String) -> MicrophoneMode? {
+        getter.flatMap { MicrophoneMode(rawValue: $0(bundleID as CFString)) }
+    }
+
+    public static func set(_ mode: MicrophoneMode, for bundleID: String) {
+        guard supported(for: bundleID).contains(mode) else { return }
+        setter?(mode.rawValue, bundleID as CFString)
     }
 }

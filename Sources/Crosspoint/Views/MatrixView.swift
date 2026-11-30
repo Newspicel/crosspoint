@@ -264,12 +264,12 @@ private struct Corner: View {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                     summaryRow("Plays on", value: output?.name ?? "No output", online: output != nil)
                     summaryRow("Records from", value: input?.name ?? "No microphone", online: input != nil)
-                    if input != nil {
+                    if input != nil, MicrophoneMode.isAvailable {
                         GridRow {
                             Text("Mic mode")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            MicModeButton()
+                            MicModeMenu()
                         }
                     }
                 }
@@ -310,35 +310,33 @@ private struct Corner: View {
     }
 }
 
-/// Shows the microphone mode macOS applies to Crosspoint and opens the
-/// system's picker for it. macOS does not let an app set the mode itself.
-private struct MicModeButton: View {
-    @State private var hovering = false
+/// The microphone mode macOS applies to one app's recording, as a menu
+/// that switches it directly. With no app given it is Crosspoint's own.
+private struct MicModeMenu: View {
+    var bundleID: String = MicrophoneMode.ownBundleID
 
     var body: some View {
-        // The choice is made in a system window, so look again regularly.
+        // The mode can also be changed in Control Center, so look again regularly.
         TimelineView(.periodic(from: .now, by: 2)) { _ in
-            Button {
-                MicrophoneMode.showPicker()
-            } label: {
-                HStack(spacing: 3) {
-                    Text(MicrophoneMode.title)
-                        .font(.system(size: 11, weight: .medium))
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.secondary)
+            let current = MicrophoneMode.current(for: bundleID)
+            let supported = MicrophoneMode.supported(for: bundleID)
+            Menu {
+                ForEach(supported, id: \.self) { mode in
+                    Toggle(mode.title, isOn: Binding(
+                        get: { current == mode },
+                        set: { _ in MicrophoneMode.set(mode, for: bundleID) }))
                 }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(hovering ? Color.hoverFill : .clear))
-                .padding(.horizontal, -5)
-                .contentShape(Rectangle())
+            } label: {
+                Text(current?.title ?? "Standard")
+                    .font(.system(size: 11, weight: .medium))
             }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .onHover { hovering = $0 }
-            .help("Opens the macOS picker for Crosspoint's microphone mode")
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
+            .fixedSize()
+            // Line the text up with the values above it.
+            .padding(.leading, -3)
+            .disabled(supported.count < 2)
+            .help("Microphone mode macOS applies to this recording")
         }
     }
 }
@@ -701,6 +699,21 @@ struct DestinationControls: View {
             }
             if column.isOnline, model.isBluetooth(column), let uid = column.deviceUID {
                 HeadphoneControls(deviceUID: uid, sample: model.sampleHeadphones)
+            }
+            if let bundleID = column.id.listenerKey, MicrophoneMode.isAvailable,
+               MicrophoneMode.supported(for: bundleID).count > 1 {
+                Divider()
+                HStack {
+                    Text("Mic mode in \(column.name)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    MicModeMenu(bundleID: bundleID)
+                }
+                Text("Voice Isolation keeps only speech. Use Standard when this app should also hear music or game sound you pin here.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !column.isOnline {
                 Button("Remove from matrix") { model.forget(column) }
