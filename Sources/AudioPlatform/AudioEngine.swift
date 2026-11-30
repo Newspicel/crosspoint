@@ -34,6 +34,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var captures: [EndpointID: CaptureUnit] = [:]
     private var metering = false
     private var meterTimer: DispatchSourceTimer?
+    private var activityTimer: DispatchSourceTimer?
+    private var lastActivity: [UInt64] = []
     private var systemListeners: [PropertyListener] = []
     private var processListeners: [AudioObjectID: [PropertyListener]] = [:]
     private var rateListeners: [AudioObjectID: PropertyListener] = [:]
@@ -69,6 +71,23 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 }
             }
             refreshEnvironment()
+
+            // Core Audio's "this process started playing" notifications do
+            // not arrive reliably, so an app could start playing, or start
+            // recording Crosspoint Mic, without ever getting its row. A
+            // cheap look every second and a half catches what they miss.
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1.5, repeating: 1.5, leeway: .milliseconds(300))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let activity = ProcessCatalog.activitySignature()
+                if activity != self.lastActivity {
+                    self.lastActivity = activity
+                    self.refreshEnvironment()
+                }
+            }
+            timer.resume()
+            activityTimer = timer
         }
     }
 
@@ -128,6 +147,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         queue.sync {
             meterTimer?.cancel()
             meterTimer = nil
+            activityTimer?.cancel()
+            activityTimer = nil
             captures.removeAll()
             sinks.removeAll()
             for id in locks.values { DeviceLock.release(id) }
@@ -160,6 +181,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 lines.append("  \(capture.id.rawValue): \(capture.routes.count) route(s)")
             }
             lines.append("playing into \(sinks.count) output(s), holding \(locks.count) switched-off device(s)")
+            lines.append("apps in the matrix: " + (currentApps.isEmpty ? "none"
+                : currentApps.map { $0.name + ($0.isPlaying ? " (playing)" : "") }.joined(separator: ", ")))
             return lines.joined(separator: "\n")
         }
     }
@@ -209,6 +232,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     }
 
     private func refreshEnvironment() {
+        lastActivity = ProcessCatalog.activitySignature()
         let devices = DeviceCatalog.snapshot()
         defaultOutputUID = devices.defaultOutputUID
         currentApps = processes.snapshot()

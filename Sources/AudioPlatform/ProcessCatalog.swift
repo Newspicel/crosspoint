@@ -29,6 +29,16 @@ struct ProcessCatalog {
     /// knows dozens of silent clients; those would only be clutter.
     private var heard: Set<EndpointID> = []
 
+    /// A cheap fingerprint of who is playing and who is recording. When it
+    /// changes, the rows of the matrix have to be rebuilt.
+    static func activitySignature() -> [UInt64] {
+        processObjects().map { object in
+            let playing = object.read(kAudioProcessPropertyIsRunningOutput, default: UInt32(0)) != 0
+            let recording = object.read(kAudioProcessPropertyIsRunningInput, default: UInt32(0)) != 0
+            return UInt64(object) << 2 | (playing ? 1 : 0) | (recording ? 2 : 0)
+        }.sorted()
+    }
+
     /// Audio process objects currently known to the HAL.
     static func processObjects() -> [AudioObjectID] {
         AudioObjectID.system.readArray(kAudioHardwarePropertyProcessObjectList, of: AudioObjectID.self)

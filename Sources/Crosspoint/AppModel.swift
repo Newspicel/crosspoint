@@ -136,7 +136,10 @@ final class AppModel {
 
     func panelVisibilityChanged(_ visible: Bool) {
         panelVisible = visible
-        if visible { refreshPermissions() }
+        if visible {
+            refreshPermissions()
+            engine?.refresh()   // what is shown should be current the moment it opens
+        }
         updateMetering()
     }
 
