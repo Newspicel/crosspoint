@@ -23,7 +23,8 @@ output is a column. Put a pin where two should meet.
   cannot drop into call quality.
 - **Browser tabs.** A small extension gives every playing tab in a Chromium
   browser its own volume. On YouTube it is YouTube's own slider.
-- **AirPods.** Listening mode and battery in the output's controls.
+- **AirPods.** Battery of both earbuds and the case right in the panel,
+  listening mode in the output's controls.
 
 Requires macOS 27 on Apple Silicon.
 
