@@ -170,7 +170,8 @@ enum Snapshot {
         controller.hide()
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
 
-        // The menu bar icon: one click opens the panel and leaves the icon
+        // The icon's own button, which is the way in when the menu bar
+        // starts no session: one click opens the panel and leaves the icon
         // selected, the next closes it again.
         var icon: [String] = []
         controller.clickStatusItem()
@@ -185,7 +186,7 @@ enum Snapshot {
             : "AFTER A SECOND CLICK: panel \(controller.isVisible ? "STILL OPEN" : "closed"), icon \(controller.statusItemIsHighlighted ? "STILL SELECTED" : "plain")")
         return (["\(switches) switches, \(resizes) panel resizes, \(wrongFrames) screen updates with the wrong panel size",
                  "content given a wrong size: the glass \(holds ? "keeps the window's size" : "FOLLOWS IT")",
-                 "menu bar icon: " + icon.joined(separator: "; "),
+                 "icon's button, without the menu bar: " + icon.joined(separator: "; "),
                  "time to draw settings: " + (drawTimes[.settings] ?? []).joined(separator: ", "),
                  "time to draw the matrix: " + (drawTimes[.matrix] ?? []).joined(separator: ", ")]
             + log.prefix(12)).joined(separator: "\n")
