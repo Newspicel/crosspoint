@@ -83,6 +83,10 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// device can be a good speaker and an unwanted microphone.
     public var disabledOutputs: Set<String> = []
     public var disabledInputs: Set<String> = []
+    /// Also keep every other app off a switched-off device, by holding it
+    /// exclusively. This is what stops Bluetooth headphones from dropping
+    /// into their low-quality call mode when some app opens their microphone.
+    public var blockDisabledDevices = true
 
     public init() {}
 
@@ -96,6 +100,7 @@ public struct RoutingState: Codable, Equatable, Sendable {
         enforceDefaultInput = try values.decodeIfPresent(Bool.self, forKey: .enforceDefaultInput) ?? false
         disabledOutputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledOutputs) ?? []
         disabledInputs = try values.decodeIfPresent(Set<String>.self, forKey: .disabledInputs) ?? []
+        blockDisabledDevices = try values.decodeIfPresent(Bool.self, forKey: .blockDisabledDevices) ?? true
     }
 
     public func isEnabled(_ uid: String, input: Bool) -> Bool {

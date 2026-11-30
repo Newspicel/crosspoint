@@ -17,8 +17,11 @@ every output is a column, and a click on a crosspoint connects them.
 - Optionally keeps the macOS default input and output on your priority
   list, so connecting headphones no longer takes over the microphone.
 - Switch any output or microphone off. It disappears from the matrix, is
-  never played to or recorded from, and macOS is moved off it if it picks
-  it as the default.
+  never played to or recorded from, macOS is moved off it if it picks it as
+  the default, and no other app can open it either. With the AirPods
+  microphone off, nothing can drop them into the low-quality call mode.
+- Listening mode (noise cancellation, transparency, adaptive) and battery
+  of AirPods, in the output's own controls.
 - Volume and mute per browser tab in Chromium browsers, through a small
   extension.
 - Lives in the menu bar, starts at login, follows light and dark mode.
@@ -57,9 +60,12 @@ This needs an administrator password and restarts audio for a second.
 
 ### Browser tabs
 
-In Settings, choose "Set up browsers", then "Export extension folder". In
-your browser open the extensions page, turn on Developer mode, choose "Load
-unpacked" and pick the exported folder.
+Chromium browsers only accept an extension that is added by hand, unless it
+comes from the Chrome Web Store. The setup guide does the rest: it registers
+the helper with every installed browser, puts the extension folder in place
+and opens the browser's extensions page. You turn on Developer mode there
+and drag the folder onto the page. The browser shows a checkmark in
+Crosspoint as soon as its extension reports in.
 
 ## How it works
 

@@ -1,4 +1,5 @@
 import AppKit
+import AudioPlatform
 import RouteCore
 import SwiftUI
 
@@ -537,7 +538,7 @@ private struct DestinationMeter: View {
     }
 }
 
-private struct DestinationControls: View {
+struct DestinationControls: View {
     var model: AppModel
     var column: DestinationColumn
 
@@ -577,6 +578,9 @@ private struct DestinationControls: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
+            if column.isOnline, model.isBluetooth(column), let uid = column.deviceUID {
+                HeadphoneControls(deviceUID: uid, sample: model.sampleHeadphones)
+            }
             if !column.isOnline {
                 Button("Remove from matrix") { model.forget(column) }
                     .controlSize(.small)
@@ -587,6 +591,113 @@ private struct DestinationControls: View {
             }
         }
         .padding(14)
-        .frame(width: 240)
+        .frame(width: 250)
+    }
+}
+
+/// Listening mode and battery of AirPods and similar headphones.
+private struct HeadphoneControls: View {
+    var deviceUID: String
+    /// Fixed content for snapshots, where there are no real headphones.
+    var sample: HeadphoneStatus?
+
+    @State private var status: HeadphoneStatus?
+    @State private var permission = Headphones.permission
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let status = sample ?? status {
+                if let battery = batteryText(status) {
+                    Label(battery, systemImage: "battery.75percent")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                if !status.availableModes.isEmpty {
+                    Divider()
+                    Text("Listening mode")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(status.availableModes, id: \.self) { mode in
+                            ModeRow(title: mode.title, selected: status.mode == mode) { choose(mode) }
+                        }
+                    }
+                }
+            } else if permission == .notDetermined {
+                Divider()
+                Button("Show headphone settings") { load() }
+                    .controlSize(.small)
+                    .help("macOS asks once for Bluetooth access, which is how the listening mode and battery are read.")
+            } else if permission == .denied {
+                Divider()
+                Text("Allow Bluetooth for Crosspoint in Privacy & Security to see the listening mode and battery here.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task {
+            guard sample == nil else { return }
+            // Only read when it will not put a permission prompt on screen
+            // unasked; then keep it fresh, the mode can change on the stems.
+            while !Task.isCancelled {
+                permission = Headphones.permission
+                if permission == .authorized { status = Headphones.status(forDeviceUID: deviceUID) }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func load() {
+        status = Headphones.status(forDeviceUID: deviceUID)   // makes macOS ask
+        permission = Headphones.permission
+    }
+
+    private func choose(_ mode: HeadphoneStatus.ListeningMode) {
+        guard sample == nil else { return }
+        Headphones.setListeningMode(mode, forDeviceUID: deviceUID)
+        status?.mode = mode
+        // The headphones have the last word: read back what they took.
+        Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            status = Headphones.status(forDeviceUID: deviceUID)
+        }
+    }
+
+    private func batteryText(_ status: HeadphoneStatus) -> String? {
+        var parts: [String] = []
+        if let left = status.batteryLeft { parts.append("Left \(left) %") }
+        if let right = status.batteryRight { parts.append("Right \(right) %") }
+        if let single = status.batterySingle, parts.isEmpty { parts.append("\(single) %") }
+        if let charging = status.batteryCase { parts.append("Case \(charging) %") }
+        return parts.isEmpty ? nil : parts.joined(separator: "   ")
+    }
+}
+
+private struct ModeRow: View {
+    var title: String
+    var selected: Bool
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: 14)
+                Text(title).font(.system(size: 12.5))
+                Spacer()
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hovering ? Color.hoverFill : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

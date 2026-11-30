@@ -129,22 +129,62 @@ enum SystemIntegration {
         }
     }
 
-    /// Browsers load unpacked extensions from a normal folder, so copy ours
-    /// out of the app bundle and show it.
-    static func exportExtension() -> String? {
+    /// Where the extension lives outside the app bundle. Browsers load an
+    /// unpacked extension from a normal folder and keep reading it from
+    /// there, so this copy is also how the extension gets updated.
+    static var extensionFolder: URL {
+        AppModel.supportDirectory.appendingPathComponent("Extension", isDirectory: true)
+    }
+
+    /// Copies the bundled extension to `extensionFolder` when it is missing
+    /// or differs from the bundled one.
+    @discardableResult
+    static func syncExtensionFolder() -> String? {
         guard let source = bundledExtension else { return "This build does not contain the extension." }
-        let target = AppModel.supportDirectory.appendingPathComponent("Extension")
+        let files = FileManager.default
+        let target = extensionFolder
+        let manifest = "manifest.json"
+        if let current = try? Data(contentsOf: target.appendingPathComponent(manifest)),
+           let bundled = try? Data(contentsOf: source.appendingPathComponent(manifest)),
+           current == bundled,
+           files.contentsEqual(atPath: source.appendingPathComponent("background.js").path,
+                               andPath: target.appendingPathComponent("background.js").path),
+           files.contentsEqual(atPath: source.appendingPathComponent("page.js").path,
+                               andPath: target.appendingPathComponent("page.js").path) {
+            return nil
+        }
         do {
-            try FileManager.default.createDirectory(at: AppModel.supportDirectory, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: target.path) {
-                try FileManager.default.removeItem(at: target)
-            }
-            try FileManager.default.copyItem(at: source, to: target)
-            NSWorkspace.shared.activateFileViewerSelecting([target])
+            try files.createDirectory(at: AppModel.supportDirectory, withIntermediateDirectories: true)
+            if files.fileExists(atPath: target.path) { try files.removeItem(at: target) }
+            try files.copyItem(at: source, to: target)
             return nil
         } catch {
             return error.localizedDescription
         }
+    }
+
+    /// Shows the extension folder in Finder, ready to be dragged.
+    static func exportExtension() -> String? {
+        if let problem = syncExtensionFolder() { return problem }
+        NSWorkspace.shared.activateFileViewerSelecting([extensionFolder])
+        return nil
+    }
+
+    /// Everything about the browser connection that needs no click: the
+    /// helper registration in every installed browser and the extension
+    /// folder. Returns an error message, or `nil`.
+    @discardableResult
+    static func prepareBrowsers() -> String? {
+        let problem = installBridge() ?? syncExtensionFolder()
+        if problem == nil { UserDefaults.standard.set(true, forKey: "didPrepareBrowsers") }
+        return problem
+    }
+
+    /// Keeps an existing browser setup working after the app was moved or
+    /// updated. Does nothing if the user never set browsers up.
+    static func refreshBrowserSetup() {
+        guard UserDefaults.standard.bool(forKey: "didPrepareBrowsers") else { return }
+        prepareBrowsers()
     }
 
     /// Opens the browser's own extensions page, where "Load unpacked" lives.

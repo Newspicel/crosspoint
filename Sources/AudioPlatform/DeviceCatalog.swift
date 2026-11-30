@@ -164,3 +164,26 @@ enum DeviceVolume {
         id.write(kAudioDevicePropertyMute, scope: output, value: UInt32(muted ? 1 : 0))
     }
 }
+
+/// Exclusive access to a device ("hog mode"). While Crosspoint holds it, no
+/// other process can start audio on that device. Taking it does not open the
+/// device, so headphones stay in their high-quality mode.
+enum DeviceLock {
+    static func owner(of id: AudioObjectID) -> pid_t {
+        id.read(kAudioDevicePropertyHogMode, default: pid_t(-1))
+    }
+
+    /// Takes the device unless another process already holds it.
+    @discardableResult
+    static func take(_ id: AudioObjectID) -> Bool {
+        let current = owner(of: id)
+        if current == getpid() { return true }
+        guard current == -1 else { return false }
+        return id.write(kAudioDevicePropertyHogMode, value: getpid()) == noErr
+    }
+
+    static func release(_ id: AudioObjectID) {
+        guard owner(of: id) == getpid() else { return }
+        id.write(kAudioDevicePropertyHogMode, value: pid_t(-1))
+    }
+}

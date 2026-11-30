@@ -66,6 +66,8 @@ final class AppModel {
     private(set) var capturePermission: PermissionStatus = .unknown
     private(set) var microphonePermission: PermissionStatus = .unknown
     var isPinned = false
+    /// Headphone state shown in snapshots, where there is no Bluetooth.
+    @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
 
     let meters = MeterStore()
 
@@ -317,6 +319,12 @@ final class AppModel {
         engine?.setOutputMuted(environment.outputs[index].isMuted, uid: uid)
     }
 
+    /// Whether this column is a Bluetooth device, which may be headphones
+    /// with a listening mode.
+    func isBluetooth(_ column: DestinationColumn) -> Bool {
+        environment.outputs.first { $0.uid == column.deviceUID }?.kind == .bluetooth
+    }
+
     func forget(_ column: DestinationColumn) {
         mutate { state in
             for id in Array(state.sources.keys) {
@@ -364,8 +372,15 @@ final class AppModel {
         }
     }
 
+    func setBlockDisabledDevices(_ enabled: Bool) { mutate { $0.blockDisabledDevices = enabled } }
     func setEnforceDefaultOutput(_ enabled: Bool) { mutate { $0.enforceDefaultOutput = enabled } }
     func setEnforceDefaultInput(_ enabled: Bool) { mutate { $0.enforceDefaultInput = enabled } }
+
+    /// Whether this browser's extension is talking to us right now. The only
+    /// real proof that the extension is installed and working.
+    func isConnected(_ browser: NativeHostInstaller.Browser) -> Bool {
+        sessions.contains { $0.bundleID == browser.bundleID }
+    }
 
     func setTabVolume(_ volume: Double, for tab: TabRow) {
         bridge?.setVolume(volume, tabID: tab.tabID, session: tab.session)

@@ -1,4 +1,5 @@
 import AppKit
+import AudioPlatform
 import BrowserBridge
 import RouteCore
 import SwiftUI
@@ -69,13 +70,19 @@ enum Snapshot {
             .app("minecraft"): 0.2, .primaryInput: 0.1,
         ]
         model.meters.devices = ["airpods": 0.5, "CrosspointFeed:0": 0.25]
+        model.sampleHeadphones = HeadphoneStatus(
+            mode: .noiseCancellation, availableModes: [.off, .transparency, .adaptive, .noiseCancellation],
+            batteryLeft: 82, batteryRight: 79, batteryCase: 64, batterySingle: nil)
         return model
     }
 
-    static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil, dark: Bool) {
+    static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,
+                       columnControls: Bool = false, dark: Bool) {
         let model = sampleModel()
         let content = Group {
-            if let setupStep {
+            if columnControls, let column = model.columns.first(where: \.isSystemDefault) {
+                DestinationControls(model: model, column: column)
+            } else if let setupStep {
                 SetupView(model: model, finish: {}, step: setupStep)
             } else if settings {
                 VStack(alignment: .leading, spacing: 0) {

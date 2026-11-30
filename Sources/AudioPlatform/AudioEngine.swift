@@ -38,6 +38,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var processListeners: [AudioObjectID: PropertyListener] = [:]
     private var rateListeners: [AudioObjectID: PropertyListener] = [:]
     private var volumeListeners: [AudioObjectID: [PropertyListener]] = [:]
+    /// Switched-off devices we hold exclusively, by UID.
+    private var locks: [String: AudioObjectID] = [:]
     private var refreshScheduled = false
     private var started = false
     private var defaultOutputUID: String?
@@ -124,6 +126,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             meterTimer = nil
             captures.removeAll()
             sinks.removeAll()
+            for id in locks.values { DeviceLock.release(id) }
+            locks.removeAll()
             rateListeners.removeAll()
             volumeListeners.removeAll()
             processListeners.removeAll()
@@ -279,6 +283,36 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
         if let uid = plan.desiredDefaultInputUID {
             DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultInputDevice, uid: uid)
+        }
+        updateLocks()
+    }
+
+    /// Holds the switched-off devices so nothing else can open them, and
+    /// lets go of the ones that were switched back on.
+    private func updateLocks() {
+        let wanted = Set(plan.lockedDeviceUIDs)
+        for (uid, id) in locks where !wanted.contains(uid) {
+            DeviceLock.release(id)
+            locks[uid] = nil
+        }
+        // Never lock what macOS is still using as its default: that would cut
+        // all sound. The default is moved first; the lock follows on the
+        // refresh that move causes.
+        let defaults: Set<AudioObjectID> = [
+            AudioObjectID.system.read(kAudioHardwarePropertyDefaultOutputDevice, default: AudioObjectID.unknown),
+            AudioObjectID.system.read(kAudioHardwarePropertyDefaultInputDevice, default: AudioObjectID.unknown),
+        ]
+        for uid in wanted {
+            guard let id = AudioObjectID.device(forUID: uid) else {
+                locks[uid] = nil   // unplugged; taken again when it returns
+                continue
+            }
+            if defaults.contains(id) { continue }
+            if DeviceLock.take(id) {
+                locks[uid] = id
+            } else {
+                log.notice("Could not lock \(uid, privacy: .public): another app holds it")
+            }
         }
     }
 

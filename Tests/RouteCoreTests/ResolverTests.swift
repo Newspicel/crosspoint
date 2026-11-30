@@ -246,6 +246,41 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(resolved.desiredDefaultOutputUID == nil)
     }
 
+    @Test func aSwitchedOffMicrophoneIsLockedForOtherApps() {
+        // AirPods are two devices in Core Audio, one per direction.
+        var world = environment()
+        world.outputs.removeAll { $0.uid == "airpods" }
+        world.inputs.removeAll { $0.uid == "airpods" }
+        world.outputs.append(DeviceInfo(uid: "airpods:output", name: "AirPods", kind: .bluetooth, outputChannels: 2))
+        world.inputs.append(DeviceInfo(uid: "airpods:input", name: "AirPods", kind: .bluetooth, inputChannels: 1))
+
+        var state = RoutingState()
+        state.setEnabled(false, uid: "airpods:input", input: true)
+        let resolved = Resolver.resolve(state: state, environment: world)
+        #expect(resolved.lockedDeviceUIDs == ["airpods:input"])
+    }
+
+    @Test func aDeviceWithBothSidesIsOnlyLockedWhenBothAreOff() {
+        // The Focusrite plays and records as one device: locking it for its
+        // microphone would take its speakers away from every app as well.
+        var state = RoutingState()
+        var world = environment()
+        world.inputs.append(DeviceInfo(uid: "focusrite", name: "Focusrite 2i2", kind: .usb, inputChannels: 2, outputChannels: 2))
+        state.setEnabled(false, uid: "focusrite", input: true)
+        #expect(Resolver.resolve(state: state, environment: world).lockedDeviceUIDs.isEmpty)
+        state.setEnabled(false, uid: "focusrite", input: false)
+        #expect(Resolver.resolve(state: state, environment: world).lockedDeviceUIDs == ["focusrite"])
+    }
+
+    @Test func lockingCanBeTurnedOffAndNeverTouchesVirtualMics() {
+        var state = RoutingState()
+        state.setEnabled(false, uid: "builtin-mic", input: true)
+        state.setEnabled(false, uid: "CrosspointMic:0", input: true)
+        #expect(Resolver.resolve(state: state, environment: environment()).lockedDeviceUIDs == ["builtin-mic"])
+        state.blockDisabledDevices = false
+        #expect(Resolver.resolve(state: state, environment: environment()).lockedDeviceUIDs.isEmpty)
+    }
+
     @Test func documentsFromBeforeThisSettingStillLoad() throws {
         let old = """
         {"enforceDefaultInput":true,"enforceDefaultOutput":false,"destinations":{},
@@ -257,6 +292,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(state.enforceDefaultInput)
         #expect(state.settings(for: .app("x")).volume == 0.5)
         #expect(state.disabledOutputs.isEmpty && state.disabledInputs.isEmpty)
+        #expect(state.blockDisabledDevices)
     }
 }
 

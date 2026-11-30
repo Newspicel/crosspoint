@@ -19,7 +19,7 @@ struct SettingsView: View {
                 priority(title: "Outputs", devices: model.outputPriority, input: false,
                          note: "Pins on the system output follow macOS when it moves to another device. With \"Keep system output on the priority list\" on, that is always the first connected device here. Drag to reorder. A switched-off output is hidden, never played to, and the system output is moved off it.")
                 priority(title: "Microphones", devices: model.inputPriority, input: true,
-                         note: "The system input works the same way. A switched-off microphone is hidden, never recorded, and never becomes the system input. Put a Crosspoint Mic on top and keep the system input on the list to make apps set to \"Default\" record your mix.")
+                         note: "The system input works the same way. A switched-off microphone is hidden, never recorded, never becomes the system input, and stays closed to other apps while Crosspoint runs. Put a Crosspoint Mic on top and keep the system input on the list to make apps set to \"Default\" record your mix.")
                 virtualMicrophones
                 browserTabs
                 permissions
@@ -63,6 +63,11 @@ struct SettingsView: View {
                       detail: "Stops headphones from taking over the microphone when they connect.",
                       isOn: Binding(get: { model.state.enforceDefaultInput },
                                     set: { model.setEnforceDefaultInput($0) }))
+            RowDivider()
+            ToggleRow(title: "Keep other apps off switched-off devices",
+                      detail: "No app can open a device you switched off, so a switched-off microphone cannot be picked or shared by accident, and AirPods with their microphone off cannot drop into the low-quality call mode. This holds while Crosspoint is running. A device that both plays and records is only held once both sides are off.",
+                      isOn: Binding(get: { model.state.blockDisabledDevices },
+                                    set: { model.setBlockDisabledDevices($0) }))
         }
     }
 
@@ -101,25 +106,31 @@ struct SettingsView: View {
 
     private var browserTabs: some View {
         SettingsGroup(title: "Browser tabs",
-             note: "Shows each playing tab under its browser with its own volume. Load the extension once per browser: open its extensions page, turn on Developer mode, choose \"Load unpacked\" and pick the exported folder.") {
+                      note: "Shows each playing tab under its browser with its own volume. A browser is connected once its extension reports in: open the browser's extensions page, turn on Developer mode and drag the extension folder onto the page.") {
             if browsers.isEmpty {
                 StatusRow(title: "No Chromium browser found", good: false) { EmptyView() }
             }
             ForEach(browsers) { browser in
-                StatusRow(title: browser.name, good: browser.isInstalled) {
-                    Text(browser.isInstalled ? "Set up" : "Not set up")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                let connected = model.isConnected(browser)
+                StatusRow(title: browser.name, good: connected) {
+                    if connected {
+                        Label("Connected", systemImage: "checkmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Add extension") {
+                            message = SystemIntegration.prepareBrowsers()
+                            browsers = NativeHostInstaller.detectedBrowsers()
+                            SystemIntegration.openExtensionsPage(of: browser)
+                            NSWorkspace.shared.activateFileViewerSelecting([SystemIntegration.extensionFolder])
+                        }
+                        .disabled(SystemIntegration.bridgeExecutable == nil)
+                    }
                 }
                 RowDivider()
             }
             HStack {
-                Button("Set up browsers") {
-                    message = SystemIntegration.installBridge()
-                    browsers = NativeHostInstaller.detectedBrowsers()
-                }
-                .disabled(SystemIntegration.bridgeExecutable == nil || browsers.isEmpty)
-                Button("Export extension folder…") {
+                Button("Show extension folder") {
                     message = SystemIntegration.exportExtension()
                 }
                 .disabled(SystemIntegration.bundledExtension == nil)

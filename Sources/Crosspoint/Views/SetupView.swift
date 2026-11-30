@@ -24,11 +24,11 @@ enum SetupStep: Int, CaseIterable {
         case .capture:
             "macOS asks once before an app may capture the sound of others. Until then Crosspoint can list your apps, but not change their volume or send them anywhere."
         case .devices:
-            "Drag them into the order you prefer and switch off the ones you never want, like a monitor's speakers or your phone's microphone."
+            "Drag them into the order you prefer and switch off the ones you never want, like a monitor's speakers or a microphone no app should ever hear. A switched-off device is closed to every other app as well."
         case .virtualMic:
             "The Crosspoint Mic is a microphone that carries whatever you pin to it. Pick it as the input in Discord, OBS or a call, and the other side hears your game, your music, or both."
         case .browsers:
-            "With a small extension, every tab that plays sound gets its own volume and mute under the browser's row."
+            "With a small extension, every tab that plays sound gets its own volume and mute under the browser's row. Browsers only let you add an extension by hand, so this takes two moves of yours."
         case .done:
             "It lives in the menu bar. Click the icon to open the matrix, right-click a row or a pin for more."
         }
@@ -45,7 +45,6 @@ struct SetupView: View {
     @State private var driverInstalled = SystemIntegration.isDriverInstalled
     @State private var installingDriver = false
     @State private var browsers = NativeHostInstaller.detectedBrowsers()
-    @State private var extensionExported = false
     @State private var launchAtLogin = SystemIntegration.launchesAtLogin
     @State private var message: String?
     @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -219,41 +218,62 @@ struct SetupView: View {
                 }
             } else {
                 SetupGroup {
-                    SetupRow(number: 1, title: "Connect your browsers",
-                             detail: browsers.map(\.name).joined(separator: ", "),
-                             done: browsers.allSatisfy(\.isInstalled)) {
-                        if !browsers.allSatisfy(\.isInstalled) {
-                            Button("Connect") {
-                                message = SystemIntegration.installBridge()
-                                browsers = NativeHostInstaller.detectedBrowsers()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(SystemIntegration.bridgeExecutable == nil)
-                        }
-                    }
-                    RowDivider()
-                    SetupRow(number: 2, title: "Save the extension folder",
-                             detail: "Crosspoint puts it in its own folder and shows it in Finder.",
-                             done: extensionExported) {
-                        Button(extensionExported ? "Show again" : "Save folder") {
-                            message = SystemIntegration.exportExtension()
-                            extensionExported = message == nil
-                        }
-                        .disabled(SystemIntegration.bundledExtension == nil)
-                    }
-                    RowDivider()
-                    SetupRow(number: 3, title: "Load it in the browser",
-                             detail: "On the extensions page turn on Developer mode, choose \"Load unpacked\" and pick that folder.",
-                             done: false) {
-                        Menu("Open extensions page") {
-                            ForEach(browsers) { browser in
-                                Button(browser.name) { SystemIntegration.openExtensionsPage(of: browser) }
+                    ForEach(Array(browsers.enumerated()), id: \.element.id) { index, browser in
+                        if index > 0 { RowDivider() }
+                        let connected = model.isConnected(browser)
+                        SetupRow(title: browser.name,
+                                 detail: connected ? "Connected. Its playing tabs now show up in the matrix."
+                                                   : "Waiting for the extension",
+                                 done: connected) {
+                            if !connected {
+                                Button("Add to \(browser.name)") { addExtension(to: browser) }
+                                    .buttonStyle(.borderedProminent)
                             }
                         }
-                        .fixedSize()
                     }
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    instruction(1, "On the extensions page that opens, turn on Developer mode at the top right.")
+                    instruction(2, "Drag the \"Extension\" folder from the Finder window onto that page.")
+                    Text("The checkmark appears as soon as the browser reports in. If the page does not open, type chrome://extensions into the address bar.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
+                .padding(.horizontal, 2)
             }
+        }
+        .task {
+            // The parts that need no click: register the helper with every
+            // installed browser and put the extension folder in place.
+            message = SystemIntegration.prepareBrowsers()
+            browsers = NativeHostInstaller.detectedBrowsers()
+        }
+        .animation(.snappy, value: model.sessions.map(\.bundleID))
+    }
+
+    private func instruction(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(number)")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .overlay(Circle().strokeBorder(Color.lineStrong, lineWidth: 1))
+            Text(text)
+                .font(.system(size: 12.5))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Puts the two things the user needs side by side: the browser's
+    /// extensions page and the folder to drop on it.
+    private func addExtension(to browser: NativeHostInstaller.Browser) {
+        message = SystemIntegration.prepareBrowsers()
+        browsers = NativeHostInstaller.detectedBrowsers()
+        SystemIntegration.openExtensionsPage(of: browser)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            NSWorkspace.shared.activateFileViewerSelecting([SystemIntegration.extensionFolder])
         }
     }
 
@@ -269,8 +289,10 @@ struct SetupView: View {
                          done: driverInstalled) { EmptyView() }
                 RowDivider()
                 SetupRow(title: "Browser tabs",
-                         detail: browsers.contains(where: \.isInstalled) ? "Connected" : "Not set up. You can add it later in Settings.",
-                         done: browsers.contains(where: \.isInstalled)) { EmptyView() }
+                         detail: browsers.contains(where: model.isConnected)
+                            ? "Connected"
+                            : "No browser has reported in yet. You can finish this later in Settings.",
+                         done: browsers.contains(where: model.isConnected)) { EmptyView() }
             }
             SetupGroup {
                 ToggleRow(title: "Open Crosspoint when you log in",
@@ -327,7 +349,7 @@ struct SetupView: View {
         case .capture: model.capturePermission == .authorized ? "Continue" : "Continue without it"
         case .devices: "Continue"
         case .virtualMic: driverInstalled ? "Continue" : "Skip for now"
-        case .browsers: browsers.contains(where: \.isInstalled) || browsers.isEmpty ? "Continue" : "Skip for now"
+        case .browsers: browsers.contains(where: model.isConnected) || browsers.isEmpty ? "Continue" : "Skip for now"
         case .done: "Open the matrix"
         }
     }

@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setup = SetupWindowController(model: model) { [weak self] in self?.statusItem.show() }
         statusItem = StatusItemController(model: model) { [weak self] in self?.setup.show() }
         SystemIntegration.enableLaunchAtLoginOnFirstRun()
+        SystemIntegration.refreshBrowserSetup()
         if !SystemIntegration.didCompleteSetup || CommandLine.arguments.contains("--setup") {
             setup.show()
         } else if CommandLine.arguments.contains("--show") {
@@ -25,8 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model?.shutdown()
     }
 
+    /// A click on the Dock icon, which only exists while the guide is open.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        statusItem?.show()
+        if setup?.isOpen == true {
+            setup.show()
+        } else {
+            statusItem?.show()
+        }
         return false
     }
 }
@@ -40,6 +46,7 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
             .flatMap(SetupStep.init(rawValue:))
         Snapshot.render(to: URL(fileURLWithPath: arguments[index + 1]),
                         settings: arguments.contains("--settings"), setupStep: step,
+                        columnControls: arguments.contains("--column-controls"),
                         dark: !arguments.contains("--light"))
     }
     exit(0)

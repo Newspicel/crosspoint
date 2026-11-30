@@ -27,6 +27,8 @@ public struct RoutingPlan: Equatable, Sendable {
     /// Set when the system default should be moved to this device.
     public var desiredDefaultOutputUID: String?
     public var desiredDefaultInputUID: String?
+    /// Devices to hold exclusively so that no other app can open them.
+    public var lockedDeviceUIDs: [String] = []
 
     public init() {}
 }
@@ -65,7 +67,24 @@ public enum Resolver {
         return pick(priority: state.inputPriority, available: available, fallback: environment.defaultInputUID)
     }
 
+    /// Which switched-off devices can be locked for everyone. A device is
+    /// locked as a whole, so one that both plays and records (an audio
+    /// interface) is only locked once both of its sides are switched off.
+    /// Headphones show up as two devices, which is why their microphone can
+    /// be locked while their speakers keep working.
+    static func lockedDevices(state: RoutingState, environment: Environment) -> [String] {
+        guard state.blockDisabledDevices else { return [] }
+        let outputs = Set(environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid))
+        let inputs = Set(environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid))
+        return outputs.union(inputs).filter { uid in
+            (!outputs.contains(uid) || !state.isEnabled(uid, input: false))
+                && (!inputs.contains(uid) || !state.isEnabled(uid, input: true))
+        }.sorted()
+    }
+
     public static func resolve(state: RoutingState, environment: Environment) -> RoutingPlan {
+        let locked = lockedDevices(state: state, environment: environment)
+
         // Turned-off devices do not exist as far as routing is concerned.
         var environment = environment
         environment.outputs.removeAll { !state.isEnabled($0.uid, input: false) }
@@ -75,6 +94,7 @@ public enum Resolver {
         let systemInput = environment.defaultInputUID
 
         var plan = RoutingPlan()
+        plan.lockedDeviceUIDs = locked
         plan.primaryOutputUID = primaryOutput(state: state, environment: environment)
         plan.primaryInputUID = primaryInput(state: state, environment: environment)
 
