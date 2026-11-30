@@ -33,6 +33,7 @@ struct TabRow: Identifiable, Equatable {
     let tabID: Int
     var title: String
     var host: String
+    var favIconURL: String?
     var volume: Double
     var muted: Bool
     var audible: Bool
@@ -362,7 +363,7 @@ final class AppModel {
     }
 
     private func tabRow(_ tab: BrowserTab, session: UUID) -> TabRow {
-        TabRow(session: session, tabID: tab.id, title: tab.title, host: tab.host,
+        TabRow(session: session, tabID: tab.id, title: tab.title, host: tab.host, favIconURL: tab.favIconURL,
                volume: tab.volume, muted: tab.muted, audible: tab.audible)
     }
 

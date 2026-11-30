@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 
 /// App icons, loaded once.
 @MainActor
@@ -19,5 +20,56 @@ enum IconProvider {
         image?.size = NSSize(width: 64, height: 64)
         cache[key] = image
         return image
+    }
+}
+
+/// Favicons of browser tabs, as reported by the extension.
+///
+/// The browser hands over an address, not the picture, so each icon is
+/// fetched once and kept for the life of the app. Only web and inline
+/// (`data:`) addresses are accepted; browser-internal ones are skipped.
+@MainActor @Observable
+final class FaviconStore {
+    static let shared = FaviconStore()
+
+    private var images: [String: NSImage] = [:]
+    @ObservationIgnored private var requested: Set<String> = []
+    @ObservationIgnored private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 8
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration)
+    }()
+
+    private static let maximumBytes = 512 * 1024
+
+    /// The icon if it is already here; otherwise starts loading it and
+    /// returns `nil`. The view redraws when it arrives.
+    func image(for address: String?) -> NSImage? {
+        guard let address, !address.isEmpty else { return nil }
+        if let image = images[address] { return image }
+        guard !requested.contains(address), let url = URL(string: address) else { return nil }
+        requested.insert(address)
+
+        switch url.scheme?.lowercased() {
+        case "data":
+            if let data = try? Data(contentsOf: url) { store(data, for: address) }
+        case "https", "http":
+            Task { [session] in
+                guard let (data, response) = try? await session.data(from: url),
+                      (response as? HTTPURLResponse)?.statusCode == 200
+                else { return }
+                self.store(data, for: address)
+            }
+        default:
+            break
+        }
+        return images[address]
+    }
+
+    private func store(_ data: Data, for address: String) {
+        guard data.count <= Self.maximumBytes, let image = NSImage(data: data), image.isValid else { return }
+        images[address] = image
     }
 }

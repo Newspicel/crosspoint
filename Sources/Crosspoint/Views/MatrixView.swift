@@ -337,9 +337,7 @@ private struct TabRowView: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: tab.audible && !tab.muted ? "speaker.wave.1" : "macwindow")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
+            TabIcon(tab: tab)
                 .frame(width: 24)
             Text(tab.title.isEmpty ? tab.host : tab.title)
                 .font(.system(size: 11.5))
@@ -357,6 +355,27 @@ private struct TabRowView: View {
         .padding(.trailing, 8)
         .frame(height: Layout.tabHeight)
         .transition(.opacity)
+    }
+}
+
+/// The site's favicon, or a plain symbol until it has loaded or when the
+/// page has none.
+private struct TabIcon: View {
+    var tab: TabRow
+
+    var body: some View {
+        if let image = FaviconStore.shared.image(for: tab.favIconURL) {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 14, height: 14)
+                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                .opacity(tab.muted ? 0.5 : 1)
+        } else {
+            Image(systemName: tab.audible && !tab.muted ? "speaker.wave.1" : "macwindow")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        }
     }
 }
 

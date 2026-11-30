@@ -45,9 +45,20 @@ enum Snapshot {
         state.updateSource(.app("com.spotify.client")) { $0.volume = 0.6 }
         state.updateSource(.app("com.hnc.Discord")) { $0.volume = 1.2 }
 
+        func sampleIcon(_ color: NSColor) -> String? {
+            let image = NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+                color.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
+                return true
+            }
+            guard let tiff = image.tiffRepresentation,
+                  let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+            else { return nil }
+            return "data:image/png;base64," + png.base64EncodedString()
+        }
         let session = BrowserSession(pid: 1, bundleID: "com.google.Chrome", tabs: [
-            BrowserTab(id: 1, title: "lofi hip hop radio", host: "youtube.com", audible: true, muted: false, volume: 0.7, favIconURL: nil),
-            BrowserTab(id: 2, title: "Daily stand-up", host: "meet.google.com", audible: false, muted: true, volume: 1, favIconURL: nil),
+            BrowserTab(id: 1, title: "lofi hip hop radio", host: "youtube.com", audible: true, muted: false, volume: 0.7, favIconURL: sampleIcon(.systemRed)),
+            BrowserTab(id: 2, title: "Daily stand-up", host: "meet.google.com", audible: false, muted: true, volume: 1, favIconURL: sampleIcon(.systemGreen)),
         ])
         let model = AppModel(preview: environment, state: state, sessions: [session])
         model.meters.sources = [
