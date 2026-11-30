@@ -27,8 +27,12 @@ final class MatrixPanel: NSPanel {
 /// The panel's content view: the glass, inset from the window edge, with a
 /// soft shadow in the shape of the glass drawn in the margin around it.
 final class PanelContainerView: NSView {
-    /// Room around the glass for the shadow.
-    static let margin: CGFloat = 32
+    /// Room around the glass for the shadow. It has to be larger than the
+    /// shadow's reach (about 2.5 times its radius, plus its offset), or the
+    /// shadow ends in a straight line at the window edge.
+    static let margin: CGFloat = 44
+    private static let shadowRadius: CGFloat = 12
+    private static let shadowDrop: CGFloat = 5
 
     let glass = NSGlassEffectView()
     /// A click in the shadow margin counts as a click outside the panel.
@@ -41,9 +45,10 @@ final class PanelContainerView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         shadowLayer.shadowColor = NSColor.black.cgColor
-        shadowLayer.shadowOpacity = 0.3
-        shadowLayer.shadowRadius = 18
-        shadowLayer.shadowOffset = CGSize(width: 0, height: -7)
+        shadowLayer.shadowOpacity = 0.26
+        shadowLayer.shadowRadius = Self.shadowRadius
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -Self.shadowDrop)
+        assert(Self.shadowRadius * 2.5 + Self.shadowDrop < Self.margin, "the shadow would be cut off")
         shadowMask.fillRule = .evenOdd
         shadowLayer.mask = shadowMask
         layer?.addSublayer(shadowLayer)
