@@ -1983,6 +1983,8 @@ typedef struct {
     _Atomic SInt64  written;        // sample time up to which the writer has written
     _Atomic int     done;
     SInt64          base;
+    _Atomic long    mapChanges;         // how often the map switcher has changed the map so far
+    long            wantedMapChanges;   // the writer goes on until there were this many; 0: no switcher
 } StressShared;
 
 typedef struct {
@@ -2083,7 +2085,14 @@ static void* StressWriter(void* context)
     Float32 buffer[kStressFrames * kFeedChannels];
     UInt64 counter = 1000000;
     SInt64 t = self->shared->base;
-    for (int cycle = 0; cycle < kStressCycles; ++cycle) {
+    // A fixed number of cycles, and while maps are being switched as many more as it takes for the
+    // switcher to have had its turns: on a machine with few cores that thread may hardly have run
+    // by the time the writer is through. Bounded, so a switcher that is stuck fails the test
+    // instead of hanging it.
+    for (int cycle = 0;
+         cycle < kStressCycles || (cycle < kStressCycles * 50
+                                   && atomic_load(&self->shared->mapChanges) < self->shared->wantedMapChanges);
+         ++cycle) {
         if (jumpy && rand_r(&self->seed) % 97 == 0) {
             switch (rand_r(&self->seed) % 6) {
             case 0: t += 1 + (SInt64)(rand_r(&self->seed) % 2000); break;
@@ -2306,6 +2315,7 @@ static void* MapSwitcher(void* context)
             ++self->errors;
         }
         ++self->changes;
+        atomic_store(&self->shared->mapChanges, self->changes);
         // Only this thread sets the map, so reading it back must give what was just set.
         const int count = GetSlotMap(current);
         if (count != kSwitchMapPairs[index] || memcmp(current, kSwitchMaps[index], (size_t)count * 8) != 0) {
@@ -2320,7 +2330,7 @@ static void* MapSwitcher(void* context)
 
 static void TestMapSwitching(void)
 {
-    StressShared shared = { .base = 600 * (SInt64)kOneSecond };
+    StressShared shared = { .base = 600 * (SInt64)kOneSecond, .wantedMapChanges = 2000 };
     atomic_store(&shared.written, shared.base);
     StressThread writer = { .shared = &shared };
     StressThread readers[3] = {
