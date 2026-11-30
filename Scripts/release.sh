@@ -1,5 +1,8 @@
 #!/bin/bash
-# Builds the archive a release carries: build/Crosspoint-<version>.zip, with Crosspoint.app inside.
+# Builds what a release carries, both with Crosspoint.app inside:
+#
+#   build/Crosspoint-<version>.dmg   for people: open it, drag the app to Applications
+#   build/Crosspoint-<version>.zip   for the app's own updater
 #
 #   VERSION=1.2.3 Scripts/release.sh
 #
@@ -17,7 +20,7 @@
 # Apple notarises it, so it opens without a warning. The updater inside the app installs a release
 # by itself only if it is signed by the same team as the copy that is running.
 #
-# The last line printed is the path of the archive.
+# The last two lines printed are the paths of the two files.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -79,21 +82,50 @@ export VERSION
 Scripts/build-app.sh
 
 ARCHIVE="build/Crosspoint-$VERSION.zip"
+IMAGE="build/Crosspoint-$VERSION.dmg"
+
+NOTARISE=0
+if [[ "$SIGNED" -eq 1 && -n "${NOTARY_APPLE_ID:-}" && -n "${NOTARY_PASSWORD:-}" && -n "${NOTARY_TEAM_ID:-}" ]]; then
+    NOTARISE=1
+elif [[ "$SIGNED" -eq 1 ]]; then
+    echo "==> Signed but not notarised: NOTARY_APPLE_ID, NOTARY_PASSWORD and NOTARY_TEAM_ID are not all set"
+fi
+
+notarise() {
+    xcrun notarytool submit "$1" --apple-id "$NOTARY_APPLE_ID" --password "$NOTARY_PASSWORD" \
+        --team-id "$NOTARY_TEAM_ID" --wait
+}
+
 rm -f "$ARCHIVE"
 ditto -c -k --keepParent build/Crosspoint.app "$ARCHIVE"
-
-if [[ "$SIGNED" -eq 1 && -n "${NOTARY_APPLE_ID:-}" && -n "${NOTARY_PASSWORD:-}" && -n "${NOTARY_TEAM_ID:-}" ]]; then
-    echo "==> Notarising (this waits for Apple, usually a few minutes)"
-    xcrun notarytool submit "$ARCHIVE" --apple-id "$NOTARY_APPLE_ID" --password "$NOTARY_PASSWORD" \
-        --team-id "$NOTARY_TEAM_ID" --wait
+if [[ "$NOTARISE" -eq 1 ]]; then
+    echo "==> Notarising the app (this waits for Apple, usually a few minutes)"
+    notarise "$ARCHIVE"
     # The ticket goes into the app, so it opens without asking Apple; the archive is made again
     # from the app that carries it.
     xcrun stapler staple build/Crosspoint.app
     rm -f "$ARCHIVE"
     ditto -c -k --keepParent build/Crosspoint.app "$ARCHIVE"
-elif [[ "$SIGNED" -eq 1 ]]; then
-    echo "==> Signed but not notarised: NOTARY_APPLE_ID, NOTARY_PASSWORD and NOTARY_TEAM_ID are not all set"
+fi
+
+# The disk image: the app next to a shortcut to Applications, which is all the instruction a
+# drag-to-install app needs. Made from the app as it is now, ticket included.
+echo "==> Making the disk image"
+STAGE="$(mktemp -d)"
+ditto build/Crosspoint.app "$STAGE/Crosspoint.app"
+ln -s /Applications "$STAGE/Applications"
+rm -f "$IMAGE"
+diskutil image create from --format UDZO --volumeName "Crosspoint" "$STAGE" "$IMAGE" >/dev/null
+rm -rf "$STAGE"
+if [[ "$SIGNED" -eq 1 ]]; then
+    codesign --force --sign "$CODESIGN_IDENTITY" --timestamp "$IMAGE"
+fi
+if [[ "$NOTARISE" -eq 1 ]]; then
+    echo "==> Notarising the disk image"
+    notarise "$IMAGE"
+    xcrun stapler staple "$IMAGE"
 fi
 
 echo "==> Done"
+echo "$IMAGE"
 echo "$ARCHIVE"

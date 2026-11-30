@@ -35,9 +35,9 @@ Requires macOS 27 on Apple Silicon.
 
 ## Install
 
-Download `Crosspoint-x.y.z.zip` from the
+Download `Crosspoint-x.y.z.dmg` from the
 [latest release](https://github.com/Newspicel/crosspoint/releases/latest),
-unpack it and move Crosspoint to Applications. Or build it yourself:
+open it and drag Crosspoint to Applications. Or build it yourself:
 
 ```bash
 Scripts/build-app.sh
@@ -101,7 +101,8 @@ Every push runs these on GitHub (`.github/workflows/tests.yml`).
 
 ### Releases
 
-Pushing a tag builds that version and publishes it:
+Pushing a tag builds that version and publishes it, as a disk image for
+people and a zip for the app's own updater:
 
 ```bash
 git tag v0.2.0

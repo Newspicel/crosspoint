@@ -149,7 +149,8 @@ Scripts/install-driver.sh     # optional, asks for the admin password
 `Scripts/test.sh` runs everything; GitHub runs it on every push
 (`.github/workflows/tests.yml`, on the `xcode-27` image: the only hosted one
 with macOS 27). A tag `v1.2.3` runs `.github/workflows/release.yml`, which
-calls `Scripts/release.sh` and publishes `Crosspoint-1.2.3.zip` as a GitHub
+calls `Scripts/release.sh` and publishes `Crosspoint-1.2.3.dmg` (to
+install from) and `Crosspoint-1.2.3.zip` (for the updater) as a GitHub
 release, signed and notarised when the repository has the secrets for it.
 
 ## Not in scope now

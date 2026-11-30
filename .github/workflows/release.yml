@@ -1,6 +1,7 @@
 name: Release
 
-# Pushing a tag like v1.2.3 builds that version and publishes it as a GitHub release.
+# Pushing a tag like v1.2.3 builds that version and publishes it as a GitHub release. Pushing the
+# same tag again (moved to another commit) builds it again and replaces the release's files.
 on:
   push:
     tags: ['v[0-9]*']
@@ -57,5 +58,10 @@ jobs:
               > unsigned-note.md
             NOTES=(--notes-file unsigned-note.md)
           fi
-          gh release create "$TAG" "build/Crosspoint-$VERSION.zip" --title "Crosspoint $VERSION" \
-            --generate-notes --verify-tag ${NOTES[@]+"${NOTES[@]}"}
+          FILES=("build/Crosspoint-$VERSION.dmg" "build/Crosspoint-$VERSION.zip")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --title "Crosspoint $VERSION" \
+              --generate-notes --verify-tag ${NOTES[@]+"${NOTES[@]}"}
+          fi
