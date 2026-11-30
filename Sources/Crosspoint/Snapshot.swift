@@ -219,15 +219,22 @@ enum Snapshot {
         // selected, the next closes it again.
         var icon: [String] = []
         controller.clickStatusItem()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.9))
         icon.append(controller.isVisible && controller.statusItemIsHighlighted
             ? "a click opens the panel and the icon stays selected"
             : "AFTER A CLICK: panel \(controller.isVisible ? "open" : "CLOSED"), icon \(controller.statusItemIsHighlighted ? "selected" : "NOT SELECTED")")
         controller.clickStatusItem()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.9))
         icon.append(!controller.isVisible && !controller.statusItemIsHighlighted
             ? "a second click closes it"
             : "AFTER A SECOND CLICK: panel \(controller.isVisible ? "STILL OPEN" : "closed"), icon \(controller.statusItemIsHighlighted ? "STILL SELECTED" : "plain")")
+        // Two clicks in quick succession are one request to open.
+        controller.clickStatusItem()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        controller.clickStatusItem()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.9))
+        icon.append(controller.isVisible ? "a double click opens it and leaves it open" : "A DOUBLE CLICK OPENED AND CLOSED IT")
+        controller.hide()
         return (["\(switches) switches, \(resizes) panel resizes, \(wrongFrames) screen updates with the wrong panel size",
                  "content given a wrong size: the glass \(holds ? "keeps the window's size" : "FOLLOWS IT")",
                  "icon's button, without the menu bar: " + icon.joined(separator: "; "),

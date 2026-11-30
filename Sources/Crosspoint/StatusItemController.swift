@@ -157,6 +157,13 @@ final class StatusItemController: NSObject {
     /// take the rest of that same click for a new one, the panel must not
     /// open again.
     private var closedByIconClick = Date.distantPast
+    /// When the panel last opened.
+    private var openedAt = Date.distantPast
+    /// How long after the panel opened or closed another click on the icon
+    /// is taken for the second half of a double click and does nothing, so
+    /// that a double click opens the panel instead of opening and closing
+    /// it. The system's own double-click time, within sensible bounds.
+    private var cooldown: TimeInterval { min(max(NSEvent.doubleClickInterval, 0.3), 0.6) }
     /// Set while the icon's selected look is ours to keep up, not the menu bar's.
     private var highlightIsOurs = false
     private var showAttempts = 0
@@ -301,7 +308,14 @@ final class StatusItemController: NSObject {
             panelLog.notice("Icon: button action left to the menu bar's session")
             return
         }
+        // The same double-click rule as with a session.
+        if isVisible ? Date().timeIntervalSince(openedAt) < cooldown
+                     : Date().timeIntervalSince(closedByIconClick) < cooldown {
+            panelLog.notice("Icon: second click of a double click, nothing changes")
+            return
+        }
         panelLog.notice("Icon: button action without a session, panel \(self.isVisible ? "closes" : "opens", privacy: .public)")
+        if isVisible { closedByIconClick = Date() }
         togglePanel()
         // The button takes its highlight away when its action returns.
         DispatchQueue.main.async { [weak self] in
@@ -404,6 +418,7 @@ final class StatusItemController: NSObject {
         let interrupted = isHiding
         hiding = nil
         guard !panel.isVisible || interrupted else { return }
+        openedAt = Date()
         model.panelVisibilityChanged(true)
         anchor = currentAnchor()
         layoutPanel()
@@ -435,6 +450,10 @@ final class StatusItemController: NSObject {
                 if let icon = self.statusItem.button?.window?.frame,
                    icon.insetBy(dx: -2, dy: -2).contains(location) {
                     if self.statusItem.expandedInterfaceSession != nil {
+                        if Date().timeIntervalSince(self.openedAt) < self.cooldown {
+                            panelLog.notice("Icon: second click of a double click, panel stays open")
+                            return
+                        }
                         // Inside a session the menu bar starts nothing new
                         // for this click and ends nothing either: closing on
                         // a second click is ours to do, pinned or not.
@@ -550,7 +569,7 @@ final class StatusItemController: NSObject {
 extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ statusItem: NSStatusItem, didBegin expandedInterfaceSession: NSStatusItemExpandedInterfaceSession) {
         lastSessionChange = Date()
-        if Date().timeIntervalSince(closedByIconClick) < 0.4 {
+        if Date().timeIntervalSince(closedByIconClick) < cooldown {
             panelLog.notice("Icon: the menu bar began a session for the click that closed the panel, turned down")
             expandedInterfaceSession.cancel()
             return
