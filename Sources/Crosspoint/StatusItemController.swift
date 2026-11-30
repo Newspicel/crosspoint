@@ -153,6 +153,10 @@ final class StatusItemController: NSObject {
     private var outsideClickMonitor: Any?
     /// When the menu bar last began or ended a session for the panel.
     private var lastSessionChange = Date.distantPast
+    /// When a click on the icon last closed the panel. Should the menu bar
+    /// take the rest of that same click for a new one, the panel must not
+    /// open again.
+    private var closedByIconClick = Date.distantPast
     /// Set while the icon's selected look is ours to keep up, not the menu bar's.
     private var highlightIsOurs = false
     private var showAttempts = 0
@@ -425,16 +429,27 @@ final class StatusItemController: NSObject {
         ) { [weak self] _ in
             let location = NSEvent.mouseLocation
             Task { @MainActor in
-                guard let self, !self.model.isPinned else { return }
+                guard let self else { return }
                 // The menu bar is drawn by the system, so a click on our own
-                // icon arrives here like a click in any other app. Closing
-                // for it would be undone a moment later, when the same click
-                // is delivered as "toggle the panel".
+                // icon arrives here like a click in any other app.
                 if let icon = self.statusItem.button?.window?.frame,
                    icon.insetBy(dx: -2, dy: -2).contains(location) {
-                    panelLog.notice("Icon: click on the icon seen as a click elsewhere, left alone")
+                    if self.statusItem.expandedInterfaceSession != nil {
+                        // Inside a session the menu bar starts nothing new
+                        // for this click and ends nothing either: closing on
+                        // a second click is ours to do, pinned or not.
+                        panelLog.notice("Icon: click on the icon during its session, panel closes")
+                        self.closedByIconClick = Date()
+                        self.close()
+                    } else {
+                        // Without a session the same click arrives once more
+                        // as the button's action, which toggles the panel.
+                        // Closing here as well would open it again.
+                        panelLog.notice("Icon: click on the icon without a session, left to the button")
+                    }
                     return
                 }
+                guard !self.model.isPinned else { return }
                 self.close()
             }
         }
@@ -535,6 +550,11 @@ final class StatusItemController: NSObject {
 extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ statusItem: NSStatusItem, didBegin expandedInterfaceSession: NSStatusItemExpandedInterfaceSession) {
         lastSessionChange = Date()
+        if Date().timeIntervalSince(closedByIconClick) < 0.4 {
+            panelLog.notice("Icon: the menu bar began a session for the click that closed the panel, turned down")
+            expandedInterfaceSession.cancel()
+            return
+        }
         panelLog.notice("Icon: the menu bar began a session, panel \(self.isVisible ? "already open" : "opens", privacy: .public)")
         show()
     }
