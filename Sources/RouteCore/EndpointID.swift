@@ -16,9 +16,12 @@ public struct EndpointID: Hashable, Sendable, CustomStringConvertible {
 
     public static func device(_ uid: String) -> EndpointID { EndpointID(rawValue: "dev:" + uid) }
     public static func app(_ key: String) -> EndpointID { EndpointID(rawValue: "app:" + key) }
+    /// An app as a destination: what that app records from the virtual mic.
+    public static func listener(_ key: String) -> EndpointID { EndpointID(rawValue: "listen:" + key) }
 
     public var deviceUID: String? { rawValue.hasPrefix("dev:") ? String(rawValue.dropFirst(4)) : nil }
     public var appKey: String? { rawValue.hasPrefix("app:") ? String(rawValue.dropFirst(4)) : nil }
+    public var listenerKey: String? { rawValue.hasPrefix("listen:") ? String(rawValue.dropFirst(7)) : nil }
     public var isPrimary: Bool { self == .primaryOutput || self == .primaryInput }
 
     public var description: String { rawValue }

@@ -40,6 +40,10 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var volumeListeners: [AudioObjectID: [PropertyListener]] = [:]
     /// Switched-off devices we hold exclusively, by UID.
     private var locks: [String: AudioObjectID] = [:]
+    /// Which slot of the virtual mic each listening app reads.
+    private var slots: [EndpointID: Int] = [:]
+    /// The slot map last given to the driver, to avoid repeating it.
+    private var sentSlotMap: [pid_t: Int] = [:]
     private var refreshScheduled = false
     private var started = false
     private var defaultOutputUID: String?
@@ -156,12 +160,12 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         for device in devices.inputs {
             lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.inputChannels) ch, \(Int(device.sampleRate)) Hz")
         }
-        if devices.buses.isEmpty {
-            lines.append("Virtual microphones: driver not loaded")
-        }
-        for bus in devices.buses {
-            let listeners = AudioObjectID.device(forUID: bus.microphoneUID).map { catalog.recorders(of: $0) } ?? []
-            lines.append("Virtual microphone \(bus.name): \(listeners.isEmpty ? "nobody is recording it" : "recorded by " + listeners.map(\.name).joined(separator: ", "))")
+        if let mic = devices.virtualMic, let microphone = AudioObjectID.device(forUID: mic.microphoneUID) {
+            let recorders = catalog.recorders(of: microphone)
+            lines.append("Virtual microphone: \(mic.name), \(mic.slots) separate mixes, "
+                + (recorders.isEmpty ? "nobody is recording it" : "recorded by " + recorders.map(\.name).joined(separator: ", ")))
+        } else {
+            lines.append("Virtual microphone: \(devices.driverNeedsUpdate ? "an older driver is installed" : "driver not loaded")")
         }
         lines.append("Audio processes (\(ProcessCatalog.processObjects().count) known to the system):")
         for app in catalog.everything() {
@@ -192,13 +196,9 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         var environment = Environment()
         environment.outputs = devices.outputs
         environment.inputs = devices.inputs
-        environment.buses = devices.buses.map { bus in
-            var bus = bus
-            if let microphone = AudioObjectID.device(forUID: bus.microphoneUID) {
-                bus.listeners = processes.recorders(of: microphone)
-            }
-            return bus
-        }
+        environment.virtualMic = devices.virtualMic
+        environment.driverNeedsUpdate = devices.driverNeedsUpdate
+        environment.listeners = updateListeners(devices.virtualMic)
         environment.defaultOutputUID = devices.defaultOutputUID
         environment.defaultInputUID = devices.defaultInputUID
         environment.apps = currentApps.map { AppDescriptor(id: $0.id, name: $0.name, isPlaying: $0.isPlaying) }
@@ -212,6 +212,44 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
         // Devices may have come or gone under the current plan.
         reconcile()
+    }
+
+    /// Finds the apps recording the virtual mic, gives each a slot of its
+    /// own, and tells the driver which process reads which slot.
+    private func updateListeners(_ mic: VirtualMic?) -> [ListeningApp] {
+        guard let mic,
+              let microphone = AudioObjectID.device(forUID: mic.microphoneUID),
+              let feed = AudioObjectID.device(forUID: mic.feedUID)
+        else {
+            slots.removeAll()
+            sentSlotMap.removeAll()
+            return []
+        }
+        let recorders = processes.recorders(of: microphone)
+        let present = Set(recorders.map { EndpointID.listener($0.key) })
+        slots = slots.filter { present.contains($0.key) }
+
+        var listeners: [ListeningApp] = []
+        var map: [pid_t: Int] = [:]
+        for recorder in recorders {
+            let id = EndpointID.listener(recorder.key)
+            if slots[id] == nil {
+                // An app keeps its slot for as long as it listens.
+                guard let free = (0..<mic.slots).first(where: { !slots.values.contains($0) }) else {
+                    log.notice("No free slot for \(recorder.name, privacy: .public)")
+                    continue
+                }
+                slots[id] = free
+            }
+            guard let slot = slots[id] else { continue }
+            for pid in recorder.pids { map[pid] = slot }
+            listeners.append(ListeningApp(id: id, name: recorder.name, iconPath: recorder.iconPath))
+        }
+        if map != sentSlotMap,
+           CrosspointDriver.setSlotMap(map.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }, feed: feed) {
+            sentSlotMap = map
+        }
+        return listeners
     }
 
     /// Follows volume and mute of every output, so a press on the volume
@@ -251,7 +289,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             && AudioCapturePermission.status != .notDetermined
 
         // Drop anything whose device was replaced or changed its sample rate.
-        for (uid, sink) in sinks where !sink.isCurrent { removeSink(uid) }
+        for (key, sink) in sinks where !sink.isCurrent { removeSink(key) }
         for (id, capture) in captures where capture.lostClock { captures[id] = nil }
         for (id, capture) in captures where !capture.isCurrent {
             if capture.tap != nil {
@@ -277,20 +315,23 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         for (id, source) in wanted {
             guard let capture = ensureCapture(for: source, app: appsByID[id]) else { continue }
             capture.setChannelMode(source.channelMode)
-            let targets = Dictionary(source.routes.map { ($0.deviceUID, $0.gain) }, uniquingKeysWith: max)
-            for uid in capture.routes.keys where targets[uid] == nil { capture.disconnect(uid) }
-            for (uid, gain) in targets {
-                if let sink = ensureSink(uid) {
-                    capture.connect(to: sink, gain: gain)
+            // A route to a listening app is told apart by the app, since
+            // all of them share the feed device.
+            var targets: [String: RoutePlan] = [:]
+            for route in source.routes { targets[route.listener?.rawValue ?? route.deviceUID] = route }
+            for key in capture.routes.keys where targets[key] == nil { capture.disconnect(key) }
+            for (key, route) in targets {
+                if let sink = ensureSink(key: key, route: route) {
+                    capture.connect(to: sink, gain: route.gain)
                 } else {
-                    capture.disconnect(uid)
+                    capture.disconnect(key)
                 }
             }
         }
 
         // Stop devices nothing plays into any more.
         let used = Set(captures.values.flatMap { $0.routes.keys })
-        for uid in sinks.keys where !used.contains(uid) { removeSink(uid) }
+        for key in sinks.keys where !used.contains(key) { removeSink(key) }
 
         watchSampleRates()
 
@@ -389,16 +430,21 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
-    private func ensureSink(_ uid: String) -> SinkUnit? {
-        if let sink = sinks[uid] { return sink }
-        guard let sink = SinkUnit(uid: uid), sink.start() else { return nil }
-        sinks[uid] = sink
+    private func ensureSink(key: String, route: RoutePlan) -> SinkUnit? {
+        var slot: Int?
+        if let listener = route.listener {
+            guard let assigned = slots[listener] else { return nil }
+            slot = assigned
+        }
+        if let sink = sinks[key] { return sink }
+        guard let sink = SinkUnit(key: key, uid: route.deviceUID, slot: slot), sink.start() else { return nil }
+        sinks[key] = sink
         return sink
     }
 
-    private func removeSink(_ uid: String) {
-        for capture in captures.values { capture.disconnect(uid) }
-        sinks[uid] = nil
+    private func removeSink(_ key: String) {
+        for capture in captures.values { capture.disconnect(key) }
+        sinks[key] = nil
     }
 
     /// A device that switches sample rate (AirPods going into call mode)
@@ -419,7 +465,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private func publishLevels() {
         var levels = Levels()
         for (id, capture) in captures { levels.sources[id] = capture.peak }
-        for (uid, sink) in sinks { levels.devices[uid] = cp_sink_take_peak(sink.sink) }
+        for (key, sink) in sinks { levels.devices[key] = cp_sink_take_peak(sink.sink) }
         DispatchQueue.main.async { [self] in
             self.levels = levels
             onLevelsChanged?()

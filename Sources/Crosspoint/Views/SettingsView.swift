@@ -78,36 +78,39 @@ struct SettingsView: View {
     }
 
     private var virtualMicrophones: some View {
-        SettingsGroup(title: "Virtual microphones",
-             note: "Adds \"Crosspoint Mic\" as an input in every app. Installing asks for your password and restarts audio for a second.") {
-            StatusRow(title: driverInstalled
-                        ? (model.hasVirtualMicrophones ? "Driver installed" : "Driver installed, waiting for audio restart")
-                        : "Driver not installed",
-                      good: driverInstalled && model.hasVirtualMicrophones) {
+        SettingsGroup(title: "Crosspoint Mic",
+                      note: "A microphone every app can pick. Each app that records it gets its own column in the matrix and hears only what you pin there. Installing asks for your password and restarts audio for a second.") {
+            StatusRow(title: driverTitle, good: driverInstalled && model.hasVirtualMicrophones) {
                 if driverInstalled {
-                    Button("Remove") {
-                        Task {
-                            message = await SystemIntegration.uninstallDriver()
-                            driverInstalled = SystemIntegration.isDriverInstalled
-                        }
+                    if model.driverNeedsUpdate {
+                        Button("Update…") { runDriver(install: true) }
                     }
+                    Button("Remove") { runDriver(install: false) }
                 } else {
-                    Button("Install…") {
-                        Task {
-                            message = await SystemIntegration.installDriver()
-                            driverInstalled = SystemIntegration.isDriverInstalled
-                        }
-                    }
-                    .disabled(SystemIntegration.bundledDriver == nil)
+                    Button("Install…") { runDriver(install: true) }
+                        .disabled(SystemIntegration.bundledDriver == nil)
                 }
             }
             if model.hasVirtualMicrophones {
                 RowDivider()
                 ToggleRow(title: "Use Crosspoint Mic as the system input",
-                          detail: "Apps set to \"Default\" then record what you pin to it, with no change in the app. Your own microphone is pinned to it when you turn this on.",
+                          detail: "Apps set to \"Default\" then record it without any change in the app, and get their own column like every other listener.",
                           isOn: Binding(get: { model.virtualMicIsSystemInput },
                                         set: { model.setVirtualMicIsSystemInput($0) }))
             }
+        }
+    }
+
+    private var driverTitle: String {
+        if !driverInstalled { return "Driver not installed" }
+        if model.driverNeedsUpdate { return "An older driver is installed" }
+        return model.hasVirtualMicrophones ? "Driver installed" : "Driver installed, waiting for audio restart"
+    }
+
+    private func runDriver(install: Bool) {
+        Task {
+            message = install ? await SystemIntegration.installDriver() : await SystemIntegration.uninstallDriver()
+            driverInstalled = SystemIntegration.isDriverInstalled
         }
     }
 

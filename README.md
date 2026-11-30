@@ -1,35 +1,33 @@
 # Crosspoint
 
-A menu bar audio router for macOS. Every app and every microphone is a row,
-every output is a column, and a click on a crosspoint connects them.
+A menu bar audio router for macOS. Every app and microphone is a row, every
+output is a column. Put a pin where two should meet.
 
-![Crosspoint in light mode](docs/panel-light.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
+  <img src="docs/panel-light.png" alt="The Crosspoint panel: apps and microphones as rows, outputs and listening apps as columns, pins where they are connected" width="620">
+</picture>
 
-- Send any app or microphone to any number of outputs at once.
-- Volume and mute per app, with real names and icons (Minecraft, not `java`).
-- Virtual microphones that every app can record from, so you can send game
-  sound, music or a mix into Discord, OBS or a call. The column is named
-  after the app that is listening, so a pin reads "TeamSpeak to Discord".
-- Pins on the system output follow macOS: when your headphones run out of
-  battery, sound moves to the next device and comes back when they return.
-  A pin on any other device stays on that device.
-- The Mac's own volume sits in the panel and stays in step with the volume
-  keys and the controls on your headphones.
-- Optionally keeps the macOS default input and output on your priority
-  list, so connecting headphones no longer takes over the microphone.
-- Switch any output or microphone off. It disappears from the matrix, is
-  never played to or recorded from, macOS is moved off it if it picks it as
-  the default, and no other app can open it either. With the AirPods
-  microphone off, nothing can drop them into the low-quality call mode.
-- Listening mode (noise cancellation, transparency, adaptive) and battery
-  of AirPods, in the output's own controls.
-- Volume and mute per browser tab in Chromium browsers, through a small
-  extension.
-- Lives in the menu bar, starts at login, follows light and dark mode.
+## What it does
+
+- **Route anything anywhere.** One app to several outputs, several apps to
+  one, each with its own volume.
+- **Send sound into other apps.** Pick "Crosspoint Mic" as the microphone in
+  Discord, OBS or a call. That app gets its own column and hears only what
+  you pin to it.
+- **Follow your devices.** Pins on the system output move with macOS when
+  headphones connect or run out of battery. A priority list can keep macOS
+  on the device you prefer.
+- **Switch devices off.** A switched-off output or microphone is hidden,
+  unused, and closed to every other app. AirPods with their microphone off
+  cannot drop into call quality.
+- **Browser tabs.** A small extension gives every playing tab in a Chromium
+  browser its own volume.
+- **AirPods.** Listening mode and battery in the output's controls.
 
 Requires macOS 27 on Apple Silicon.
 
-## Build and run
+## Install
 
 ```bash
 Scripts/build-app.sh
@@ -39,65 +37,29 @@ Scripts/build-app.sh
 open build/Crosspoint.app
 ```
 
-On first launch a short setup guide walks through the permissions, your
-devices, the virtual microphone and the browser extension. It is also in
-Settings and in the menu bar icon's right-click menu.
+A setup guide walks through permissions, your devices, the Crosspoint Mic
+driver and the browser extension.
 
-The build signs with your first "Apple Development" certificate if you have
-one, otherwise ad hoc. With an ad hoc signature macOS asks for the
-permissions again after every rebuild.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/setup-dark.png">
+  <img src="docs/setup-light.png" alt="First step of the setup guide" width="380">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/controls-dark.png">
+  <img src="docs/controls-light.png" alt="Controls of an AirPods output: volume, battery, listening mode" width="220">
+</picture>
 
-### Virtual microphones
-
-The "Crosspoint Mic" devices come from a small audio driver. Install it from
-Settings in the app, or from the terminal:
-
-```bash
-Scripts/install-driver.sh
-```
-
-This needs an administrator password and restarts audio for a second.
-`Scripts/uninstall-driver.sh` removes it again.
-
-### Browser tabs
-
-Chromium browsers only accept an extension that is added by hand, unless it
-comes from the Chrome Web Store. The setup guide does the rest: it registers
-the helper with every installed browser, puts the extension folder in place
-and opens the browser's extensions page. You turn on Developer mode there
-and drag the folder onto the page. The browser shows a checkmark in
-Crosspoint as soon as its extension reports in.
-
-## How it works
-
-Apps are captured with Core Audio process taps. An app you have not touched
-is left completely alone. Once you change its volume or routing, its own
-output is silenced and Crosspoint replays it where the matrix says.
-
-Each connection has its own lock-free buffer. The reading side resamples
-and slowly adjusts its speed to hold a steady fill, which is what lets two
-devices with different sample rates and drifting clocks share one signal.
-
-| Part | Path | |
-|---|---|---|
-| RouteCore | `Sources/RouteCore` | Routing model, priority rules, app naming. No Apple APIs. |
-| RTAudio | `Sources/RTAudio` | Real-time mixer in C. |
-| AudioPlatform | `Sources/AudioPlatform` | Core Audio: devices, taps, apps. |
-| Crosspoint | `Sources/Crosspoint` | The menu bar app. |
-| BrowserBridge, CrosspointBridge | `Sources/` | Connection to the browser extension. |
-| Driver | `Driver/` | The virtual microphones. |
-| Extension | `Extension/` | Chromium extension. |
-
-`plan.md` has the design in more detail.
+The build signs with your first "Apple Development" certificate, or ad hoc
+if you have none. With an ad hoc signature macOS asks for the permissions
+again after every rebuild.
 
 ## Limits
 
-- macOS exposes audio per app, not per window.
-- Browser tabs get volume and mute, not separate routing, and only in
-  Chromium browsers.
-- macOS has no per-app input setting. An app left on "Default" uses the
-  system default input; pick "Crosspoint Mic" in the app itself, or make it
-  the system default.
+- macOS exposes audio per app, not per window. Browser tabs get volume and
+  mute, not their own routing.
+- An app cannot be handed sound directly. It has to record Crosspoint Mic.
+- Conversation Awareness and Spatial Audio of AirPods are reserved for
+  Apple's own apps.
 
 ## Development
 
@@ -109,9 +71,9 @@ swift test
 Driver/test/run.sh
 ```
 
-`Crosspoint --diagnose` prints the devices and audio apps Core Audio
-reports. `Crosspoint --snapshot out.png [--light] [--settings]` renders the
-panel with sample content.
+`plan.md` describes the design. `Crosspoint --diagnose` prints what Core
+Audio reports, and `Crosspoint --snapshot out.png` renders the panel with
+sample content.
 
 ## License
 

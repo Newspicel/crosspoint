@@ -76,10 +76,18 @@ struct ProcessCatalog {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// An app recording from a device, with the processes doing it.
+    struct Recorder {
+        var key: String
+        var name: String
+        var iconPath: String?
+        var pids: [pid_t]
+    }
+
     /// Apps that are recording from this device right now.
-    mutating func recorders(of device: AudioObjectID) -> [BusListener] {
+    mutating func recorders(of device: AudioObjectID) -> [Recorder] {
         let own = getpid()
-        var found: [String: BusListener] = [:]
+        var found: [String: Recorder] = [:]
         for object in Self.processObjects() {
             guard object.read(kAudioProcessPropertyIsRunningInput, default: UInt32(0)) != 0 else { continue }
             let pid = object.read(kAudioProcessPropertyPID, default: pid_t(-1))
@@ -87,7 +95,9 @@ struct ProcessCatalog {
             let devices = object.readArray(kAudioProcessPropertyDevices,
                                            scope: kAudioObjectPropertyScopeInput, of: AudioObjectID.self)
             guard devices.contains(device), let identity = identity(for: pid) else { continue }
-            found[identity.key] = BusListener(name: identity.name, iconPath: identity.iconPath ?? identity.bundlePath)
+            found[identity.key, default: Recorder(key: identity.key, name: identity.name,
+                                                  iconPath: identity.iconPath ?? identity.bundlePath, pids: [])]
+                .pids.append(pid)
         }
         return found.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }

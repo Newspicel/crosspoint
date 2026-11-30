@@ -62,29 +62,44 @@ final class IOUnit {
 
 /// An output device we mix into.
 final class SinkUnit {
+    /// What tells sinks apart: the device, or for a slot of the virtual mic
+    /// the app that listens on it.
+    let key: String
     let uid: String
     let unit: IOUnit
     let sink: OpaquePointer
     let sampleRate: Double
     let bufferFrames: UInt32
 
-    init?(uid: String) {
+    /// `slot` picks a channel pair of the virtual mic's feed device; `nil`
+    /// plays on the device's normal stereo pair.
+    init?(key: String, uid: String, slot: Int?) {
         guard let deviceID = AudioObjectID.device(forUID: uid),
               let unit = IOUnit(deviceID: deviceID)
         else { return nil }
         let channels = deviceID.channelCount(scope: kAudioObjectPropertyScopeOutput)
         let rate = unit.sampleRate
-        guard channels > 0, rate > 0, let sink = cp_sink_create() else { return nil }
+        guard channels > 0, rate > 0 else { return nil }
 
-        // Multichannel interfaces say which pair is "the" stereo output.
-        var pair = deviceID.readArray(kAudioDevicePropertyPreferredChannelsForStereo,
-                                      scope: kAudioObjectPropertyScopeOutput, of: UInt32.self)
-        if pair.count != 2 || pair.contains(where: { $0 == 0 || Int($0) > channels }) { pair = [1, 2] }
-        let left = pair[0] - 1
-        let right = channels > 1 ? pair[1] - 1 : left   // same index means mono
+        let left: UInt32
+        let right: UInt32
+        if let slot {
+            guard slot >= 0, slot * 2 + 1 < channels else { return nil }
+            left = UInt32(slot * 2)
+            right = left + 1
+        } else {
+            // Multichannel interfaces say which pair is "the" stereo output.
+            var pair = deviceID.readArray(kAudioDevicePropertyPreferredChannelsForStereo,
+                                          scope: kAudioObjectPropertyScopeOutput, of: UInt32.self)
+            if pair.count != 2 || pair.contains(where: { $0 == 0 || Int($0) > channels }) { pair = [1, 2] }
+            left = pair[0] - 1
+            right = channels > 1 ? pair[1] - 1 : left   // same index means mono
+        }
+        guard let sink = cp_sink_create() else { return nil }
         cp_io_set_output_channels(unit.io, left, right)
         cp_io_set_sink(unit.io, sink)
 
+        self.key = key
         self.uid = uid
         self.unit = unit
         self.sink = sink
@@ -267,12 +282,12 @@ final class CaptureUnit {
     }
 
     func connect(to sink: SinkUnit, gain: Float) {
-        if let existing = routes[sink.uid] {
+        if let existing = routes[sink.key] {
             if existing.sink === sink {
                 cp_route_set_gain(existing.route, gain)
                 return
             }
-            disconnect(sink.uid)
+            disconnect(sink.key)
         }
         // Cushion: one buffer of each side plus 5 ms for scheduling jitter.
         let ratio = sampleRate / sink.sampleRate
@@ -285,11 +300,11 @@ final class CaptureUnit {
             log.error("No free route slot for \(self.id.rawValue, privacy: .public)")
             return
         }
-        routes[sink.uid] = Route(route: route, sink: sink)
+        routes[sink.key] = Route(route: route, sink: sink)
     }
 
-    func disconnect(_ sinkUID: String) {
-        guard let entry = routes.removeValue(forKey: sinkUID) else { return }
+    func disconnect(_ sinkKey: String) {
+        guard let entry = routes.removeValue(forKey: sinkKey) else { return }
         cp_source_detach(source, entry.route)
         cp_sink_detach(entry.sink.sink, entry.route)
         // Both audio threads may still be inside a cycle that saw the route.
@@ -299,7 +314,7 @@ final class CaptureUnit {
     }
 
     func disconnectAll() {
-        for uid in Array(routes.keys) { disconnect(uid) }
+        for key in Array(routes.keys) { disconnect(key) }
     }
 
     /// Adopts the current sample rate after `isCurrent` turned false for an app.

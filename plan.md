@@ -9,9 +9,10 @@ connects them. Open source, Swift, native.
 - **Matrix routing**: any source to any number of destinations at once.
 - **Per-app volume and mute**, real app names and icons (Minecraft, not `java`).
 - **Inputs too**: microphones and interfaces are sources like apps.
-- **Virtual microphones**: "Crosspoint Mic" / "Crosspoint Mic 2" show up as
-  inputs in every app (Discord, OBS, Zoom). Whatever you route into them is
-  what the other side hears.
+- **Send sound into apps**: "Crosspoint Mic" is one microphone every app can
+  pick. The driver knows which process is reading and serves each from its
+  own slot, so every listening app is a column with its own mix. A new
+  listener starts out with the system microphone pinned to it.
 - **Survives device changes**: routes are stored by device identity. A device
   that disappears goes dormant and comes back by itself. A pin on the system
   output (or the system input) follows macOS when it moves to another
@@ -44,7 +45,7 @@ connects them. Open source, Swift, native.
 | BrowserBridge | `Sources/BrowserBridge` | Swift | Local socket server that the browser extension talks to. |
 | CrosspointBridge | `Sources/CrosspointBridge` | Swift CLI | Native messaging host started by the browser, relays to the app. |
 | Crosspoint | `Sources/Crosspoint` | SwiftUI + AppKit | Menu bar item, glass panel, matrix, settings. |
-| Driver | `Driver/` | C | Audio server plug-in providing the virtual microphones. |
+| Driver | `Driver/` | C | Audio server plug-in: Crosspoint Mic, with a slot per recording process. |
 | Extension | `Extension/` | JS (Manifest V3) | Tab list and per-tab volume for Chromium browsers. |
 
 ### Audio path
@@ -52,7 +53,8 @@ connects them. Open source, Swift, native.
 ```
 app ──process tap──┐                       ┌── output device (IOProc)
 mic ──device IOProc┼─► per-route ring ─────┼── output device
-                   │   (resample + gain)   └── Crosspoint Mic (driver)
+                   │   (resample + gain)   └── feed slot ─► driver ─► the app
+                                                            that reads that slot
 ```
 
 - Apps are captured with Core Audio process taps (no injection, no
@@ -77,7 +79,7 @@ mic ──device IOProc┼─► per-route ring ─────┼── output 
   is the only clean way. Electron apps (Discord, Slack) are separate apps and
   work fully.
 - macOS has no per-app input setting. Apps left on "Default" follow the
-  system default input, which Crosspoint can point at a virtual mic.
+  system default input, which Crosspoint can point at Crosspoint Mic.
 - The driver install needs an admin password once (`Scripts/install-driver.sh`).
 
 ## Look and layout
@@ -95,7 +97,8 @@ direction when you connect something.
 - Rows: microphones, then apps. Each row has icon, name, a
   fader with a segmented meter under it, and mute. Browser tabs sit under
   their browser.
-- Columns: physical outputs, then virtual mics, with angled names. The
+- Columns: physical outputs, then the apps listening on Crosspoint Mic,
+  with angled names. The
   device macOS uses is marked as the system output. A click on a column
   opens its volume. Devices that hold routes
   but are unplugged stay visible, dimmed, with dashed wires.

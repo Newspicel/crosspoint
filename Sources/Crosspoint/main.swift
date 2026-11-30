@@ -47,7 +47,7 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
         Snapshot.render(to: URL(fileURLWithPath: arguments[index + 1]),
                         settings: arguments.contains("--settings"), setupStep: step,
                         columnControls: arguments.contains("--column-controls"),
-                        silentMicrophone: arguments.contains("--silent-microphone"),
+                        notice: arguments.contains("--notice"),
                         dark: !arguments.contains("--light"))
     }
     exit(0)
@@ -56,9 +56,9 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
 if arguments.contains("--measure") {
     // Prints the panel size the content reports and the size it needs.
     MainActor.assumeIsolated {
-        for silent in [false, true] {
-            let result = Snapshot.measure(silentMicrophone: silent)
-            print(silent ? "with warning:   " : "without warning:",
+        for notice in [false, true] {
+            let result = Snapshot.measure(notice: notice)
+            print(notice ? "with warning:   " : "without warning:",
                   "reported \(Int(result.reported.width))x\(Int(result.reported.height)),",
                   "needed \(Int(result.needed.width))x\(Int(result.needed.height))")
         }

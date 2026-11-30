@@ -1,52 +1,92 @@
+import CoreAudio
 import CoreBluetooth
 import Foundation
 import IOBluetooth
 
-/// What Bluetooth headphones report about themselves, beyond audio.
+/// Battery of Bluetooth headphones, in percent, where they report it.
 public struct HeadphoneStatus: Equatable, Sendable {
-    public enum ListeningMode: Int, Sendable, CaseIterable {
-        case off = 1
-        case noiseCancellation = 2
-        case transparency = 3
-        case adaptive = 4
-
-        public var title: String {
-            switch self {
-            case .off: "Off"
-            case .noiseCancellation: "Noise Cancellation"
-            case .transparency: "Transparency"
-            case .adaptive: "Adaptive"
-            }
-        }
-    }
-
-    /// `nil` when the headphones report a mode this app does not know.
-    public var mode: ListeningMode?
-    /// Empty when the headphones have no listening modes.
-    public var availableModes: [ListeningMode]
-    /// Percent, where the headphones report it.
     public var batteryLeft: Int?
     public var batteryRight: Int?
     public var batteryCase: Int?
     public var batterySingle: Int?
 
-    public init(mode: ListeningMode?, availableModes: [ListeningMode], batteryLeft: Int? = nil,
-                batteryRight: Int? = nil, batteryCase: Int? = nil, batterySingle: Int? = nil) {
-        self.mode = mode
-        self.availableModes = availableModes
+    public init(batteryLeft: Int? = nil, batteryRight: Int? = nil, batteryCase: Int? = nil, batterySingle: Int? = nil) {
         self.batteryLeft = batteryLeft
         self.batteryRight = batteryRight
         self.batteryCase = batteryCase
         self.batterySingle = batterySingle
     }
+
+    public var isEmpty: Bool {
+        batteryLeft == nil && batteryRight == nil && batteryCase == nil && batterySingle == nil
+    }
+}
+
+/// Noise control of AirPods and Beats: what they let through.
+public enum ListeningMode: UInt32, Sendable, CaseIterable {
+    case off = 1
+    case noiseCancellation = 2
+    case transparency = 3
+    case adaptive = 4
+
+    public var title: String {
+        switch self {
+        case .off: "Off"
+        case .noiseCancellation: "Noise Cancellation"
+        case .transparency: "Transparency"
+        case .adaptive: "Adaptive"
+        }
+    }
 }
 
 /// Listening mode and battery of AirPods and similar headphones.
 ///
-/// macOS has no public interface for these. The values come from the
-/// Bluetooth framework's own device object, read by name at run time; if a
-/// future macOS drops them, the controls simply do not appear.
+/// Neither has a documented interface. The listening mode is a property of
+/// the headphones' own Core Audio device (found by the pods-control
+/// project, github.com/raulgg/pods-control); the battery comes from the
+/// Bluetooth framework's device object. Both are looked up at run time, so
+/// if a future macOS drops them the controls simply do not appear.
 public enum Headphones {
+    // Core Audio properties of an Apple Bluetooth audio device.
+    private static let modeSelector: AudioObjectPropertySelector = 0x6C73_746D      // 'lstm'
+    private static let supportSelector: AudioObjectPropertySelector = 0x6C73_6D73   // 'lsms'
+
+    public struct NoiseControl: Equatable, Sendable {
+        /// `nil` when the headphones report a value this app does not know.
+        public var mode: ListeningMode?
+        public var available: [ListeningMode]
+        public var canChange: Bool
+
+        public init(mode: ListeningMode?, available: [ListeningMode], canChange: Bool) {
+            self.mode = mode
+            self.available = available
+            self.canChange = canChange
+        }
+    }
+
+    /// `nil` for a device without noise control. Needs no permission.
+    public static func noiseControl(forDeviceUID uid: String) -> NoiseControl? {
+        guard let device = AudioObjectID.device(forUID: uid), device.has(modeSelector) else { return nil }
+        let raw = device.read(modeSelector, default: UInt32(0))
+        let mask = device.read(supportSelector, default: UInt32(0))
+        var available: [ListeningMode] = [.off]
+        if mask & 0b010 != 0 { available.append(.transparency) }
+        if mask & 0b100 != 0 { available.append(.adaptive) }
+        if mask & 0b001 != 0 { available.append(.noiseCancellation) }
+        var address = AudioPlatform.address(modeSelector)
+        var settable: DarwinBoolean = false
+        AudioObjectIsPropertySettable(device, &address, &settable)
+        return NoiseControl(mode: ListeningMode(rawValue: raw), available: available, canChange: settable.boolValue)
+    }
+
+    /// Asks the headphones to switch. They have the last word (Off, for
+    /// one, can be disabled in their settings), so read the mode back
+    /// afterwards instead of assuming it took.
+    public static func setListeningMode(_ mode: ListeningMode, forDeviceUID uid: String) {
+        guard let device = AudioObjectID.device(forUID: uid), device.has(modeSelector) else { return }
+        device.write(modeSelector, value: mode.rawValue)
+    }
+
     /// Bluetooth access, which macOS asks for the first time it is used.
     public static var permission: PermissionStatus {
         switch CBCentralManager.authorization {
@@ -66,49 +106,19 @@ public enum Headphones {
         return address
     }
 
-    private static func device(forDeviceUID uid: String) -> IOBluetoothDevice? {
+    /// The first call makes macOS ask for Bluetooth access. Returns `nil`
+    /// for anything that is not a connected Bluetooth device.
+    public static func status(forDeviceUID uid: String) -> HeadphoneStatus? {
         guard let address = address(fromDeviceUID: uid),
               let device = IOBluetoothDevice(addressString: address), device.isConnected()
         else { return nil }
-        return device
-    }
-
-    private static func number(_ device: IOBluetoothDevice, _ key: String) -> Int? {
-        guard device.responds(to: NSSelectorFromString(key)) else { return nil }
-        return (device.value(forKey: key) as? NSNumber)?.intValue
-    }
-
-    /// The first call makes macOS ask for Bluetooth access. Returns `nil`
-    /// for anything that is not a connected Bluetooth headphone.
-    public static func status(forDeviceUID uid: String) -> HeadphoneStatus? {
-        guard let device = device(forDeviceUID: uid) else { return nil }
-        var modes: [HeadphoneStatus.ListeningMode] = []
-        let cancels = number(device, "isANCSupported") == 1
-        let passes = number(device, "isTransparencySupported") == 1
-        if cancels || passes {
-            modes.append(.off)
-            if passes { modes.append(.transparency) }
-            // Adaptive needs both, and exists on the in-ear models only.
-            if cancels, passes, !(device.name ?? "").localizedCaseInsensitiveContains("max") { modes.append(.adaptive) }
-            if cancels { modes.append(.noiseCancellation) }
-        }
         func battery(_ key: String) -> Int? {
-            guard let value = number(device, key), value > 0, value <= 100 else { return nil }
+            guard device.responds(to: NSSelectorFromString(key)),
+                  let value = (device.value(forKey: key) as? NSNumber)?.intValue, value > 0, value <= 100
+            else { return nil }
             return value
         }
-        return HeadphoneStatus(
-            mode: number(device, "listeningMode").flatMap(HeadphoneStatus.ListeningMode.init(rawValue:)),
-            availableModes: modes,
-            batteryLeft: battery("batteryPercentLeft"),
-            batteryRight: battery("batteryPercentRight"),
-            batteryCase: battery("batteryPercentCase"),
-            batterySingle: battery("batteryPercentSingle"))
-    }
-
-    public static func setListeningMode(_ mode: HeadphoneStatus.ListeningMode, forDeviceUID uid: String) {
-        guard let device = device(forDeviceUID: uid),
-              device.responds(to: NSSelectorFromString("setListeningMode:"))
-        else { return }
-        device.setValue(NSNumber(value: UInt8(mode.rawValue)), forKey: "listeningMode")
+        return HeadphoneStatus(batteryLeft: battery("batteryPercentLeft"), batteryRight: battery("batteryPercentRight"),
+                               batteryCase: battery("batteryPercentCase"), batterySingle: battery("batteryPercentSingle"))
     }
 }

@@ -103,8 +103,8 @@ struct MatrixView: View {
             rise = max(rise, width * sin(angle) + thickness * cos(angle))
             reach = max(reach, CGFloat(index) * Layout.cell + Layout.cell / 2 + 5 + width * cos(angle))
         }
-        return (max(Layout.minimumHeader, rise + Layout.columnFoot + 6),
-                reach - CGFloat(columns.count) * Layout.cell + 8)
+        return (max(Layout.minimumHeader, rise + Layout.columnFoot + 12),
+                reach - CGFloat(columns.count) * Layout.cell + 14)
     }
 
     var body: some View {
@@ -539,13 +539,9 @@ private struct AddAppButton: View {
                     .foregroundStyle(.primary)
                 if model.hasVirtualMicrophones {
                     Text("In the app, choose Crosspoint Mic as its microphone. In Discord that is Voice & Video, Input Device.")
-                    Text("While the app is recording, it shows up here as a column with its own name. Whatever you pin to that column is what the other side hears.")
-                    Toggle("Always show unused virtual mics", isOn: Binding(
-                        get: { model.state.showIdleVirtualMics },
-                        set: { model.setShowIdleVirtualMics($0) }))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .padding(.top, 2)
+                    Text("While the app is recording, it gets its own column here. Every app hears only what you pin to its column, and starts out with your microphone.")
+                } else if model.driverNeedsUpdate {
+                    Text("This needs the new Crosspoint Mic driver. The update button is at the bottom of this panel.")
                 } else {
                     Text("This needs the Crosspoint Mic driver, a microphone that carries whatever you pin to it. Apps record from it like from any other microphone.")
                     Button("Open the setup guide") {
@@ -657,7 +653,7 @@ private struct DestinationMeter: View {
     var column: DestinationColumn
 
     var body: some View {
-        let level = column.deviceUID.flatMap { model.meters.devices[$0] } ?? 0
+        let level = column.meterKey.flatMap { model.meters.devices[$0] } ?? 0
         SegmentMeter(position: meterPosition(level), segments: 7)
             .frame(width: 24, height: 3)
     }
@@ -727,66 +723,63 @@ private struct HeadphoneControls: View {
     var sample: HeadphoneStatus?
 
     @State private var status: HeadphoneStatus?
+    @State private var noise: Headphones.NoiseControl?
     @State private var permission = Headphones.permission
 
     var body: some View {
+        let shown = sample != nil ? Headphones.NoiseControl(
+            mode: .noiseCancellation, available: [.off, .transparency, .adaptive, .noiseCancellation],
+            canChange: true) : noise
+
         VStack(alignment: .leading, spacing: 8) {
-            if let status = sample ?? status {
-                if let battery = batteryText(status) {
-                    Label(battery, systemImage: "battery.75percent")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                if !status.availableModes.isEmpty {
-                    Divider()
-                    Text("Listening mode")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(status.availableModes, id: \.self) { mode in
-                            ModeRow(title: mode.title, selected: status.mode == mode) { choose(mode) }
-                        }
-                    }
-                }
-            } else if permission == .notDetermined {
-                Divider()
-                Button("Show headphone settings") { load() }
-                    .controlSize(.small)
-                    .help("macOS asks once for Bluetooth access, which is how the listening mode and battery are read.")
-            } else if permission == .denied {
-                Divider()
-                Text("Allow Bluetooth for Crosspoint in Privacy & Security to see the listening mode and battery here.")
+            if let status = sample ?? status, let battery = batteryText(status) {
+                Label(battery, systemImage: "battery.75percent")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            } else if permission == .notDetermined {
+                Button("Show battery") {
+                    status = Headphones.status(forDeviceUID: deviceUID)   // makes macOS ask
+                    permission = Headphones.permission
+                }
+                .controlSize(.small)
+                .help("macOS asks once for Bluetooth access, which is how the battery level is read.")
+            }
+
+            if let shown, shown.available.count > 1 {
+                Divider()
+                Text("Listening mode")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(shown.available, id: \.self) { mode in
+                        ModeRow(title: mode.title, selected: shown.mode == mode) { choose(mode) }
+                            .disabled(!shown.canChange)
+                    }
+                }
             }
         }
         .task {
             guard sample == nil else { return }
-            // Only read when it will not put a permission prompt on screen
-            // unasked; then keep it fresh, the mode can change on the stems.
+            // The mode can change on the stems or in Control Center, so keep
+            // looking while this is open. Battery is only read when that
+            // will not put a permission prompt on screen unasked.
+            var tick = 0
             while !Task.isCancelled {
-                permission = Headphones.permission
-                if permission == .authorized { status = Headphones.status(forDeviceUID: deviceUID) }
-                try? await Task.sleep(for: .seconds(2))
+                noise = Headphones.noiseControl(forDeviceUID: deviceUID)
+                if tick % 10 == 0 {
+                    permission = Headphones.permission
+                    if permission == .authorized { status = Headphones.status(forDeviceUID: deviceUID) }
+                }
+                tick += 1
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }
 
-    private func load() {
-        status = Headphones.status(forDeviceUID: deviceUID)   // makes macOS ask
-        permission = Headphones.permission
-    }
-
-    private func choose(_ mode: HeadphoneStatus.ListeningMode) {
+    private func choose(_ mode: ListeningMode) {
         guard sample == nil else { return }
         Headphones.setListeningMode(mode, forDeviceUID: deviceUID)
-        status?.mode = mode
-        // The headphones have the last word: read back what they took.
-        Task {
-            try? await Task.sleep(for: .milliseconds(700))
-            status = Headphones.status(forDeviceUID: deviceUID)
-        }
+        // No optimistic checkmark: the next read shows what the headphones did.
     }
 
     private func batteryText(_ status: HeadphoneStatus) -> String? {

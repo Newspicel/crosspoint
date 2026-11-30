@@ -5,11 +5,34 @@ import RouteCore
 
 /// Names shared with the driver (see `Driver/CrosspointDriver.c`).
 public enum CrosspointDriver {
-    public static let busCount = 2
-    public static func microphoneUID(_ bus: Int) -> String { "CrosspointMic:\(bus)" }
-    public static func feedUID(_ bus: Int) -> String { "CrosspointFeed:\(bus)" }
+    /// The microphone other apps record from.
+    public static let microphoneUID = "CrosspointMic:0"
+    /// The hidden device the mixes are written into, two channels per slot.
+    public static let feedUID = "CrosspointFeed:0"
     /// UID prefix of the private aggregate devices that carry our taps.
     static let tapAggregatePrefix = "Crosspoint-Tap-"
+    /// Custom property of the feed device: which process reads which slot.
+    static let slotMapSelector: AudioObjectPropertySelector = 0x6370_736C   // 'cpsl'
+
+    /// Tells the driver which recording process gets which slot. The value
+    /// is a list of (pid, slot) pairs of 32-bit integers.
+    @discardableResult
+    static func setSlotMap(_ map: [(pid: pid_t, slot: Int)], feed: AudioObjectID) -> Bool {
+        var bytes = Data()
+        for entry in map {
+            var pid = Int32(entry.pid)
+            var slot = Int32(entry.slot)
+            bytes.append(Data(bytes: &pid, count: 4))
+            bytes.append(Data(bytes: &slot, count: 4))
+        }
+        var address = address(slotMapSelector)
+        var value = bytes as CFData
+        let status = withUnsafePointer(to: &value) {
+            AudioObjectSetPropertyData(feed, &address, 0, nil, UInt32(MemoryLayout<CFData>.size), $0)
+        }
+        if status != noErr { log.error("Setting the slot map failed: \(status)") }
+        return status == noErr
+    }
 }
 
 struct DeviceSnapshot {
@@ -17,7 +40,9 @@ struct DeviceSnapshot {
     var outputIDs: [AudioObjectID] = []
     var outputs: [DeviceInfo] = []
     var inputs: [DeviceInfo] = []
-    var buses: [VirtualBus] = []
+    var virtualMic: VirtualMic?
+    /// A driver from before per-app mixes is installed.
+    var driverNeedsUpdate = false
     var defaultOutputUID: String?
     var defaultInputUID: String?
 }
@@ -53,13 +78,16 @@ enum DeviceCatalog {
             if info.inputChannels > 0 { snapshot.inputs.append(info) }
         }
 
-        for bus in 0..<CrosspointDriver.busCount {
-            let microphone = CrosspointDriver.microphoneUID(bus)
-            let feed = CrosspointDriver.feedUID(bus)
-            guard AudioObjectID.device(forUID: feed) != nil,
-                  let info = snapshot.inputs.first(where: { $0.uid == microphone })
-            else { continue }
-            snapshot.buses.append(VirtualBus(feedUID: feed, microphoneUID: microphone, name: info.name))
+        if let feed = AudioObjectID.device(forUID: CrosspointDriver.feedUID),
+           let microphone = snapshot.inputs.first(where: { $0.uid == CrosspointDriver.microphoneUID }) {
+            let channels = feed.channelCount(scope: kAudioObjectPropertyScopeOutput)
+            if channels >= 4 {
+                snapshot.virtualMic = VirtualMic(feedUID: CrosspointDriver.feedUID, microphoneUID: microphone.uid,
+                                                 name: microphone.name, slots: channels / 2)
+            } else {
+                // The first driver: one shared stereo mix per device.
+                snapshot.driverNeedsUpdate = true
+            }
         }
 
         snapshot.defaultOutputUID = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)

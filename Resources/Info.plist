@@ -33,7 +33,7 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>Crosspoint reads the microphones you connect in the matrix so it can send them to outputs and virtual microphones.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Crosspoint reads the listening mode and battery of your headphones and lets you change the mode.</string>
+    <string>Crosspoint reads the battery level of your headphones.</string>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License</string>
 </dict>

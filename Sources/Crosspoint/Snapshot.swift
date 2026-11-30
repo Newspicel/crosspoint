@@ -8,9 +8,8 @@ import SwiftUI
 /// without touching the screen. Used for the README and for checking layout.
 @MainActor
 enum Snapshot {
-    /// `silentMicrophone` shows the state where a virtual mic is the system
-    /// input and nothing is pinned to it.
-    static func sampleModel(silentMicrophone: Bool = false) -> AppModel {
+    /// `notice` shows the panel with a warning under the matrix.
+    static func sampleModel(notice: Bool = false) -> AppModel {
         var environment = RouteCore.Environment()
         environment.outputs = [
             DeviceInfo(uid: "speakers", name: "MacBook Pro Speakers", kind: .builtIn, outputChannels: 2, volume: 0.5),
@@ -24,13 +23,13 @@ enum Snapshot {
             DeviceInfo(uid: "CrosspointMic:0", name: "Crosspoint Mic", kind: .virtual, inputChannels: 2, isCrosspointBus: true),
             DeviceInfo(uid: "phone", name: "iPhone Microphone", kind: .other, inputChannels: 1),
         ]
-        environment.buses = [
-            VirtualBus(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0", name: "Crosspoint Mic",
-                       listeners: [BusListener(
-                           name: "Discord",
-                           iconPath: NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord")?.path)]),
-            VirtualBus(feedUID: "CrosspointFeed:1", microphoneUID: "CrosspointMic:1", name: "Crosspoint Mic 2"),
-        ]
+        environment.virtualMic = VirtualMic(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0",
+                                            name: "Crosspoint Mic", slots: 8)
+        let discordIn = EndpointID.listener("com.hnc.Discord")
+        let obsIn = EndpointID.listener("com.obsproject.obs-studio")
+        environment.listeners = [ListeningApp(
+            id: discordIn, name: "Discord",
+            iconPath: NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord")?.path)]
         environment.defaultOutputUID = "airpods"
         environment.defaultInputUID = "scarlett"
         environment.apps = [
@@ -45,21 +44,24 @@ enum Snapshot {
         state.inputPriority = ["scarlett", "mic", "phone"]
         state.setEnabled(false, uid: "display", input: false)
         state.setEnabled(false, uid: "phone", input: true)
-        if silentMicrophone {
-            // Also a narrow matrix, where the warning has to wrap the most.
-            environment.defaultInputUID = "CrosspointMic:0"
-            state.virtualMicIsSystemInput = true
+        if notice {
+            // A narrow matrix, where a notice has to wrap the most.
+            environment.driverNeedsUpdate = true
+            environment.virtualMic = nil
+            environment.listeners = []
             environment.outputs.removeAll { $0.uid == "scarlett" }
             state.setEnabled(false, uid: "display", input: false)
         } else {
-            state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
-            state.toggleRoute(from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
-            state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
+            // Discord hears the microphone and a little of the game; OBS is
+            // set up from last time but not running.
+            state.toggleRoute(from: .primaryInput, kind: .input, to: discordIn)
+            state.toggleRoute(from: .app("minecraft"), kind: .app, to: discordIn)
+            state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: discordIn)
+            state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: obsIn)
+            state.updateDestination(obsIn) { $0.lastKnownName = "OBS" }
         }
-        if !silentMicrophone {
+        if !notice {
             state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("scarlett"))
-            state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("usb-dac"))
-            state.updateDestination(.device("usb-dac")) { $0.lastKnownName = "USB DAC" }
         }
         state.updateSource(.app("com.spotify.client")) { $0.volume = 0.6 }
         state.updateSource(.app("com.hnc.Discord")) { $0.volume = 1.2 }
@@ -84,10 +86,8 @@ enum Snapshot {
             .app("com.hnc.Discord"): 0.35, .app("com.google.Chrome"): 0.6,
             .app("minecraft"): 0.2, .primaryInput: 0.1,
         ]
-        model.meters.devices = ["airpods": 0.5, "CrosspointFeed:0": 0.25]
-        model.sampleHeadphones = HeadphoneStatus(
-            mode: .noiseCancellation, availableModes: [.off, .transparency, .adaptive, .noiseCancellation],
-            batteryLeft: 82, batteryRight: 79, batteryCase: 64, batterySingle: nil)
+        model.meters.devices = ["airpods": 0.5, "listen:com.hnc.Discord": 0.25]
+        model.sampleHeadphones = HeadphoneStatus(batteryLeft: 82, batteryRight: 79, batteryCase: 64)
         return model
     }
 
@@ -97,9 +97,9 @@ enum Snapshot {
     /// in a window that is too small, with nothing but the report to go by.
     /// It does not catch text that wraps taller than it was measured; the
     /// rendered snapshots are the check for that.
-    static func measure(silentMicrophone: Bool) -> (reported: CGSize, needed: CGSize) {
+    static func measure(notice: Bool) -> (reported: CGSize, needed: CGSize) {
         var reported = CGSize.zero
-        let model = sampleModel(silentMicrophone: silentMicrophone)
+        let model = sampleModel(notice: notice)
         let live = NSHostingView(rootView: PanelRootView(model: model, close: {}, quit: {},
                                                          onSizeChange: { reported = $0 }))
         live.sizingOptions = []
@@ -114,8 +114,8 @@ enum Snapshot {
     }
 
     static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,
-                       columnControls: Bool = false, silentMicrophone: Bool = false, dark: Bool) {
-        let model = sampleModel(silentMicrophone: silentMicrophone)
+                       columnControls: Bool = false, notice: Bool = false, dark: Bool) {
+        let model = sampleModel(notice: notice)
         let content = Group {
             if columnControls, let column = model.columns.first(where: \.isSystemDefault) {
                 DestinationControls(model: model, column: column)

@@ -35,8 +35,8 @@ struct PanelRootView: View {
                         if model.capturePermission == .notDetermined || model.capturePermission == .denied {
                             PermissionNotice(model: model)
                         }
-                        if let bus = model.silentSystemMicrophone {
-                            SilentMicrophoneNotice(model: model, bus: bus)
+                        if model.driverNeedsUpdate {
+                            DriverUpdateNotice()
                         }
                         if model.microphonePermission == .denied,
                            model.plan.sources.contains(where: { $0.kind == .input && !$0.routes.isEmpty }) {
@@ -100,17 +100,24 @@ private struct PermissionNotice: View {
     }
 }
 
-/// Shown when the system microphone is a virtual mic that carries nothing.
-private struct SilentMicrophoneNotice: View {
-    var model: AppModel
-    var bus: VirtualBus
+/// Shown while the driver from before per-app mixes is still installed.
+private struct DriverUpdateNotice: View {
+    @State private var working = false
+    @State private var problem: String?
 
     var body: some View {
-        Notice(title: "\(bus.name) is your system microphone, but nothing is pinned to it",
-               detail: "Apps that use the default microphone record silence right now.") {
-            Button("Send my microphone to it") { model.sendMicrophone(to: bus) }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+        Notice(title: "The Crosspoint Mic driver needs an update",
+               detail: problem ?? "The new one gives every app that records Crosspoint Mic its own mix. Asks for your password; sound pauses for a second.") {
+            Button(working ? "Updating…" : "Update driver…") {
+                working = true
+                Task {
+                    problem = await SystemIntegration.installDriver()
+                    working = false
+                }
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .disabled(working || SystemIntegration.bundledDriver == nil)
         }
     }
 }

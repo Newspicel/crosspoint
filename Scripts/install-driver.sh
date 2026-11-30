@@ -43,6 +43,6 @@ if ! sudo killall coreaudiod; then
 fi
 
 echo
-echo "Done. \"Crosspoint Mic\" and \"Crosspoint Mic 2\" should now be listed as input devices"
+echo "Done. \"Crosspoint Mic\" should now be listed as an input device"
 echo "(System Settings > Sound > Input). If they are missing, restart the Mac once."
 echo "To remove the driver again, run Scripts/uninstall-driver.sh"

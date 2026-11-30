@@ -2,6 +2,9 @@ import Foundation
 import Testing
 @testable import RouteCore
 
+/// Discord as a destination: what it records from the virtual mic.
+private let discordIn = EndpointID.listener("com.hnc.Discord")
+
 private func environment() -> Environment {
     var environment = Environment()
     environment.outputs = [
@@ -14,7 +17,9 @@ private func environment() -> Environment {
         DeviceInfo(uid: "airpods", name: "AirPods", kind: .bluetooth, inputChannels: 1),
         DeviceInfo(uid: "CrosspointMic:0", name: "Crosspoint Mic", kind: .virtual, inputChannels: 2, isCrosspointBus: true),
     ]
-    environment.buses = [VirtualBus(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0", name: "Crosspoint Mic")]
+    environment.virtualMic = VirtualMic(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0",
+                                        name: "Crosspoint Mic", slots: 8)
+    environment.listeners = [ListeningApp(id: discordIn, name: "Discord")]
     environment.defaultOutputUID = "speakers"
     environment.defaultInputUID = "builtin-mic"
     environment.apps = [
@@ -56,9 +61,10 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func oneSourceFansOutToSeveralDestinations() {
         var state = RoutingState()
         state.toggleRoute(from: spotify, kind: .app, to: .device("airpods"))
-        state.toggleRoute(from: spotify, kind: .app, to: .device("CrosspointFeed:0"))
+        state.toggleRoute(from: spotify, kind: .app, to: discordIn)
         let source = plan(state, environment(), spotify)
         #expect(source?.routes.map(\.deviceUID) == ["CrosspointFeed:0", "airpods", "speakers"])
+        #expect(source?.routes.map(\.listener) == [discordIn, nil, nil])
     }
 
     @Test func primaryFollowsPriorityAndFallsThroughWhenDeviceDies() {
@@ -129,7 +135,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
     @Test func inputsAreOnlyOpenedWhenRouted() {
         var state = RoutingState()
         #expect(plan(state, environment(), .primaryInput)?.managed == false)
-        state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
+        state.toggleRoute(from: .primaryInput, kind: .input, to: discordIn)
         let source = plan(state, environment(), .primaryInput)
         #expect(source?.managed == true)
         #expect(source?.captureDeviceUID == "builtin-mic")
@@ -143,12 +149,37 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(resolved.primaryInputUID == "airpods")
     }
 
-    @Test func virtualMicCannotFeedItself() {
+    @Test func anAppOnlyHearsUsWhileItIsListening() {
         var state = RoutingState()
-        let mic = EndpointID.device("CrosspointMic:0")
-        state.toggleRoute(from: mic, kind: .input, to: .device("CrosspointFeed:0"))
-        state.toggleRoute(from: mic, kind: .input, to: .device("speakers"))
-        #expect(plan(state, environment(), mic)?.routes.map(\.deviceUID) == ["speakers"])
+        state.toggleRoute(from: spotify, kind: .app, to: discordIn)
+        var world = environment()
+        #expect(plan(state, world, spotify)?.routes.contains { $0.listener == discordIn } == true)
+
+        // Discord leaves the call: the pin stays, the route sleeps.
+        world.listeners = []
+        #expect(plan(state, world, spotify)?.routes.contains { $0.listener != nil } == false)
+        #expect(state.isRouted(spotify, kind: .app, to: discordIn))
+
+        // Without the driver nothing can be sent to an app at all.
+        world = environment()
+        world.virtualMic = nil
+        #expect(plan(state, world, spotify)?.routes.contains { $0.listener != nil } == false)
+    }
+
+    @Test func twoListeningAppsGetSeparateMixes() {
+        var state = RoutingState()
+        let teamSpeakIn = EndpointID.listener("com.teamspeak.TeamSpeak3")
+        var world = environment()
+        world.listeners.append(ListeningApp(id: teamSpeakIn, name: "TeamSpeak 3"))
+        state.toggleRoute(from: spotify, kind: .app, to: discordIn)
+        state.toggleRoute(from: .primaryInput, kind: .input, to: teamSpeakIn)
+        #expect(plan(state, world, spotify)?.routes.compactMap(\.listener) == [discordIn])
+        #expect(plan(state, world, .primaryInput)?.routes.compactMap(\.listener) == [teamSpeakIn])
+    }
+
+    @Test func theVirtualMicIsNeverASource() {
+        let resolved = Resolver.resolve(state: RoutingState(), environment: environment())
+        #expect(!resolved.sources.contains { $0.id == .device("CrosspointMic:0") })
     }
 
     @Test func enforcementAsksForDefaultOnlyWhenItDiffers() {
@@ -312,7 +343,7 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(state.settings(for: .app("x")).volume == 0.5)
         #expect(state.disabledOutputs.isEmpty && state.disabledInputs.isEmpty)
         #expect(state.blockDisabledDevices)
-        #expect(!state.showIdleVirtualMics)
+        #expect(state.knownListeners.isEmpty)
     }
 }
 

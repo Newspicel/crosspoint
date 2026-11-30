@@ -26,7 +26,7 @@ enum SetupStep: Int, CaseIterable {
         case .devices:
             "Drag them into the order you prefer and switch off the ones you never want, like a monitor's speakers or a microphone no app should ever hear. A switched-off device is closed to every other app as well."
         case .virtualMic:
-            "The Crosspoint Mic is a microphone that carries whatever you pin to it. Pick it as the input in Discord, OBS or a call, and the other side hears your game, your music, or both. In the matrix the app then gets its own column."
+            "Crosspoint Mic is a microphone every app can pick. Choose it as the input in Discord, OBS or a call, and that app gets its own column in the matrix. It hears your microphone to begin with, plus whatever else you pin to its column."
         case .browsers:
             "With a small extension, every tab that plays sound gets its own volume and mute under the browser's row. Browsers only let you add an extension by hand, so this takes two moves of yours."
         case .done:
@@ -174,15 +174,16 @@ struct SetupView: View {
     private var virtualMicControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             SetupGroup {
-                SetupRow(title: driverInstalled
-                            ? (model.hasVirtualMicrophones ? "Crosspoint Mic is installed" : "Installed, waiting for audio to restart")
-                            : "Crosspoint Mic driver",
-                         detail: driverInstalled
+                SetupRow(title: !driverInstalled ? "Crosspoint Mic driver"
+                            : model.driverNeedsUpdate ? "An older driver is installed"
+                            : model.hasVirtualMicrophones ? "Crosspoint Mic is installed"
+                            : "Installed, waiting for audio to restart",
+                         detail: driverInstalled && !model.driverNeedsUpdate
                             ? "It shows up as an input in every app."
                             : "Asks for your password. Sound pauses for a second while audio restarts.",
                          done: driverInstalled && model.hasVirtualMicrophones) {
-                    if !driverInstalled {
-                        Button(installingDriver ? "Installing…" : "Install driver…") {
+                    if !driverInstalled || model.driverNeedsUpdate {
+                        Button(installingDriver ? "Installing…" : (model.driverNeedsUpdate ? "Update driver…" : "Install driver…")) {
                             installingDriver = true
                             Task {
                                 message = await SystemIntegration.installDriver()
@@ -198,7 +199,7 @@ struct SetupView: View {
             if driverInstalled {
                 SetupGroup(title: "How apps find it") {
                     ToggleRow(title: "Use Crosspoint Mic as the system input",
-                              detail: "Apps set to \"Default\" then record your mix without any change. Leave it off to choose Crosspoint Mic in each app's own audio settings instead.",
+                              detail: "Apps set to \"Default\" then record it without any change. Leave it off to choose Crosspoint Mic in each app's own audio settings instead.",
                               isOn: Binding(get: { model.virtualMicIsSystemInput },
                                             set: { model.setVirtualMicIsSystemInput($0) }))
                 }

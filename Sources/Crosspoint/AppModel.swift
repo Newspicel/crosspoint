@@ -51,9 +51,11 @@ struct DestinationColumn: Identifiable, Equatable {
     var isOnline: Bool
     /// Device the column plays on.
     var deviceUID: String?
-    /// App icon to show instead of the symbol: the app that listens on a
-    /// virtual mic.
+    /// App icon to show instead of the symbol, for an app that listens on
+    /// the virtual mic.
     var iconPath: String?
+    /// Key of this column's level meter.
+    var meterKey: String?
     /// The output macOS currently uses. Its pins follow the system output
     /// when that moves to another device.
     var isSystemDefault = false
@@ -173,14 +175,19 @@ final class AppModel {
         var next = state
         // Virtual mics used to sit in the microphone list. A document from
         // then that had one on top meant "use it as the system input".
-        if next.inputPriority.first == CrosspointDriver.microphoneUID(0), next.enforceDefaultInput {
+        if next.inputPriority.first == CrosspointDriver.microphoneUID, next.enforceDefaultInput {
             next.virtualMicIsSystemInput = true
+        }
+        // Pins used to go to the virtual mic as a device. They now go to the
+        // app that listens, so the old ones have nowhere to point.
+        for (id, settings) in next.sources where settings.routes?.keys.contains(where: Self.isFeed) == true {
+            next.updateSource(id) { $0.routes = $0.routes?.filter { !Self.isFeed($0.key) } }
         }
         next.inputPriority.removeAll { $0.hasPrefix("CrosspointMic:") }
         next.noteDevices(outputs: environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid),
                          inputs: environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid))
         rememberNames(in: &next)
-        rememberListeners(in: &next)
+        welcomeListeners(in: &next)
         if next != state {
             state = next
             store?.save(state)
@@ -198,8 +205,7 @@ final class AppModel {
                 state.sources[id]?.lastKnownName = name
             }
             for destination in (settings.routes ?? [:]).keys {
-                guard let uid = destination.deviceUID, !environment.buses.contains(where: { $0.feedUID == uid }),
-                      let name = deviceName(uid),
+                guard let uid = destination.deviceUID, let name = deviceName(uid),
                       state.destinations[destination]?.lastKnownName != name
                 else { continue }
                 state.updateDestination(destination) { $0.lastKnownName = name }
@@ -207,21 +213,29 @@ final class AppModel {
         }
     }
 
-    /// Remembers which apps listened on each virtual mic, so a column that
-    /// still holds pins keeps its name while the app is not recording.
-    private func rememberListeners(in state: inout RoutingState) {
-        for bus in environment.buses where !bus.listeners.isEmpty {
-            let names = bus.listeners.map(\.name).joined(separator: ", ")
-            let id = EndpointID.device(bus.feedUID)
-            if state.destinations[id]?.lastKnownName != names {
-                state.updateDestination(id) { $0.lastKnownName = names }
+    private static func isFeed(_ id: EndpointID) -> Bool {
+        id.deviceUID?.hasPrefix("CrosspointFeed:") == true
+    }
+
+    /// Remembers the apps that listen on the virtual mic, so their column
+    /// keeps its name between calls. An app seen for the first time gets the
+    /// system microphone pinned to it: someone who picks Crosspoint Mic in a
+    /// call app expects to be heard.
+    private func welcomeListeners(in state: inout RoutingState) {
+        for listener in environment.listeners {
+            if state.destinations[listener.id]?.lastKnownName != listener.name {
+                state.updateDestination(listener.id) { $0.lastKnownName = listener.name }
+            }
+            guard let key = listener.id.listenerKey, !state.knownListeners.contains(key) else { continue }
+            state.knownListeners.insert(key)
+            if !state.isRouted(.primaryInput, kind: .input, to: listener.id) {
+                state.toggleRoute(from: .primaryInput, kind: .input, to: listener.id)
             }
         }
     }
 
     private func deviceName(_ uid: String) -> String? {
         environment.outputs.first { $0.uid == uid }?.name
-            ?? environment.buses.first { $0.feedUID == uid }?.name
     }
 
     private func applyPlan() {
@@ -375,54 +389,17 @@ final class AppModel {
         }
     }
 
-    /// The first virtual microphone is the macOS input, so apps set to
-    /// "Default" record the mix.
+    /// The virtual microphone is the macOS input, so apps set to "Default"
+    /// become listeners without any change in the app.
     var virtualMicIsSystemInput: Bool { state.virtualMicIsSystemInput }
 
     func setVirtualMicIsSystemInput(_ enabled: Bool) {
-        let feed = EndpointID.device(CrosspointDriver.feedUID(0))
-        let alreadyFed = isFed(CrosspointDriver.feedUID(0))
-        mutate { state in
-            state.virtualMicIsSystemInput = enabled
-            // An empty virtual mic as the system input would make every app
-            // record silence, so start it off with your microphone.
-            if enabled, !alreadyFed, !state.isRouted(.primaryInput, kind: .input, to: feed) {
-                state.toggleRoute(from: .primaryInput, kind: .input, to: feed)
-            }
-        }
+        mutate { $0.virtualMicIsSystemInput = enabled }
         if enabled { ensurePermission(for: .input) }
     }
 
-    /// Whether anything at all is pinned into this virtual mic.
-    private func isFed(_ feedUID: String) -> Bool {
-        state.sources.values.contains { ($0.routes ?? [:])[.device(feedUID)] != nil }
-    }
-
-    /// The virtual mic macOS uses as its input while nothing is pinned into
-    /// it. Every app on the default microphone records silence then.
-    var silentSystemMicrophone: VirtualBus? {
-        environment.buses.first { $0.microphoneUID == environment.defaultInputUID && !isFed($0.feedUID) }
-    }
-
-    /// Pins the system microphone into a virtual mic.
-    func sendMicrophone(to bus: VirtualBus) {
-        mutate { state in
-            let feed = EndpointID.device(bus.feedUID)
-            if !state.isRouted(.primaryInput, kind: .input, to: feed) {
-                state.toggleRoute(from: .primaryInput, kind: .input, to: feed)
-            }
-        }
-        ensurePermission(for: .input)
-    }
-
     func setBlockDisabledDevices(_ enabled: Bool) { mutate { $0.blockDisabledDevices = enabled } }
-    func setShowIdleVirtualMics(_ enabled: Bool) { mutate { $0.showIdleVirtualMics = enabled } }
 
-    /// Virtual mics that exist but are not shown as a column right now.
-    var hiddenVirtualMics: [VirtualBus] {
-        let shown = Set(columns.compactMap(\.deviceUID))
-        return environment.buses.filter { !shown.contains($0.feedUID) }
-    }
     func setEnforceDefaultOutput(_ enabled: Bool) { mutate { $0.enforceDefaultOutput = enabled } }
     func setEnforceDefaultInput(_ enabled: Bool) { mutate { $0.enforceDefaultInput = enabled } }
 
@@ -543,31 +520,12 @@ final class AppModel {
             columns.append(DestinationColumn(id: .device(device.uid), name: device.name,
                                              subtitle: isDefault ? "System output" : nil,
                                              symbol: Self.symbol(for: device, input: false),
-                                             isOnline: true, deviceUID: device.uid, isSystemDefault: isDefault))
+                                             isOnline: true, deviceUID: device.uid, meterKey: device.uid,
+                                             isSystemDefault: isDefault))
         }
         // The system output first: that is where most pins are.
         columns.sort { $0.isSystemDefault && !$1.isSystemDefault }
-        for bus in environment.buses where state.isEnabled(bus.feedUID, input: false) {
-            // A virtual mic is a way into an app, so it is shown as that app.
-            // While no app listens and nothing is pinned to it there is
-            // nothing to show.
-            let listeners = bus.listeners
-            let pinned = isFed(bus.feedUID)
-            guard !listeners.isEmpty || pinned || state.showIdleVirtualMics else { continue }
-            let remembered = state.destinations[.device(bus.feedUID)]?.lastKnownName
-            let name: String
-            let subtitle: String
-            if listeners.isEmpty {
-                name = remembered ?? bus.name
-                subtitle = remembered == nil ? "Nobody is listening" : "Not listening right now"
-            } else {
-                name = listeners.map(\.name).joined(separator: ", ")
-                subtitle = "via \(bus.name)"
-            }
-            columns.append(DestinationColumn(id: .device(bus.feedUID), name: name, subtitle: subtitle,
-                                             symbol: "mic.badge.plus", isOnline: true, deviceUID: bus.feedUID,
-                                             iconPath: listeners.count == 1 ? listeners[0].iconPath : nil))
-        }
+        columns += listenerColumns
         // Destinations that hold routes but are not connected.
         var offline: Set<EndpointID> = []
         for settings in state.sources.values {
@@ -583,6 +541,33 @@ final class AppModel {
             columns.append(DestinationColumn(
                 id: id, name: state.destinations[id]?.lastKnownName ?? "Unknown device",
                 subtitle: "Not connected", symbol: "bolt.horizontal.circle", isOnline: false, deviceUID: nil))
+        }
+        return columns
+    }
+
+    /// One column per app that hears the virtual mic: the ones listening
+    /// now, and the ones that still hold pins from last time.
+    private var listenerColumns: [DestinationColumn] {
+        var columns: [DestinationColumn] = []
+        let micName = environment.virtualMic?.name ?? "Crosspoint Mic"
+        for listener in environment.listeners {
+            columns.append(DestinationColumn(id: listener.id, name: listener.name, subtitle: "via \(micName)",
+                                             symbol: "mic.badge.plus", isOnline: true, deviceUID: nil,
+                                             iconPath: listener.iconPath, meterKey: listener.id.rawValue))
+        }
+        var remembered: Set<EndpointID> = []
+        for settings in state.sources.values {
+            for destination in (settings.routes ?? [:]).keys
+            where destination.listenerKey != nil && !columns.contains(where: { $0.id == destination }) {
+                remembered.insert(destination)
+            }
+        }
+        for id in remembered.sorted(by: { $0.rawValue < $1.rawValue }) {
+            let bundle = id.listenerKey.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)?.path }
+            columns.append(DestinationColumn(
+                id: id, name: state.destinations[id]?.lastKnownName ?? "An app",
+                subtitle: "Not listening right now", symbol: "mic.badge.plus", isOnline: false, deviceUID: nil,
+                iconPath: bundle, meterKey: nil))
         }
         return columns
     }
@@ -620,7 +605,9 @@ final class AppModel {
         }
     }
 
-    var hasVirtualMicrophones: Bool { !environment.buses.isEmpty }
+    var hasVirtualMicrophones: Bool { environment.virtualMic != nil }
+    /// An older driver is installed that cannot give each app its own mix.
+    var driverNeedsUpdate: Bool { environment.driverNeedsUpdate }
 
     /// The icon says what the thing is (a laptop, a phone, earbuds) before
     /// it says which way the sound goes; the section already tells that.

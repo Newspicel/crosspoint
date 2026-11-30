@@ -35,38 +35,39 @@ public struct DeviceInfo: Equatable, Sendable, Identifiable {
     }
 }
 
-/// An app that is recording from a virtual microphone right now.
-public struct BusListener: Equatable, Sendable, Identifiable {
+/// The one virtual microphone the driver provides. Every app that records
+/// it gets its own mix: the driver knows which app is reading and serves
+/// each from its own slot of the hidden feed device.
+public struct VirtualMic: Equatable, Sendable {
+    /// Hidden device Crosspoint writes the mixes into.
+    public var feedUID: String
+    /// The microphone other apps see.
+    public var microphoneUID: String
+    public var name: String
+    /// How many apps can have their own mix at once.
+    public var slots: Int
+
+    public init(feedUID: String, microphoneUID: String, name: String, slots: Int) {
+        self.feedUID = feedUID
+        self.microphoneUID = microphoneUID
+        self.name = name
+        self.slots = slots
+    }
+}
+
+/// An app that is recording from the virtual microphone right now, which
+/// makes it a destination in the matrix.
+public struct ListeningApp: Equatable, Sendable, Identifiable {
+    /// `EndpointID.listener` of the app's stable key.
+    public var id: EndpointID
     public var name: String
     /// Path to the app bundle or an icon file, for display.
     public var iconPath: String?
 
-    public var id: String { name }
-
-    public init(name: String, iconPath: String? = nil) {
+    public init(id: EndpointID, name: String, iconPath: String? = nil) {
+        self.id = id
         self.name = name
         self.iconPath = iconPath
-    }
-}
-
-/// A virtual microphone provided by the driver: we write into `feedUID`,
-/// other apps record from `microphoneUID`.
-public struct VirtualBus: Equatable, Sendable, Identifiable {
-    public var feedUID: String
-    public var microphoneUID: String
-    public var name: String
-    /// Who hears what is pinned to this bus. An app cannot be sent sound
-    /// directly; it only ever records an input device. Knowing which apps
-    /// record this one is what lets the matrix say "to Discord".
-    public var listeners: [BusListener]
-
-    public var id: String { feedUID }
-
-    public init(feedUID: String, microphoneUID: String, name: String, listeners: [BusListener] = []) {
-        self.feedUID = feedUID
-        self.microphoneUID = microphoneUID
-        self.name = name
-        self.listeners = listeners
     }
 }
 
@@ -90,7 +91,12 @@ public struct Environment: Equatable, Sendable {
     public var outputs: [DeviceInfo] = []
     /// Devices that can record audio, including Crosspoint's virtual mics.
     public var inputs: [DeviceInfo] = []
-    public var buses: [VirtualBus] = []
+    public var virtualMic: VirtualMic?
+    /// Apps recording the virtual microphone right now.
+    public var listeners: [ListeningApp] = []
+    /// An older Crosspoint driver is installed that cannot give each app
+    /// its own mix.
+    public var driverNeedsUpdate = false
     public var defaultOutputUID: String?
     public var defaultInputUID: String?
     public var apps: [AppDescriptor] = []
