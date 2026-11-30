@@ -39,6 +39,7 @@ run "Swift packages" swift test
 if command -v node >/dev/null; then
     run "Extension: restart" node Extension/test/restart.test.js Extension/background.js
     run "Extension: tab volume and YouTube" node Extension/test/youtube.test.js Extension
+    run "Extension: synced sites" node Extension/test/sites.test.js Extension
 else
     RESULTS+=("skipped Extension (node is not installed)")
 fi

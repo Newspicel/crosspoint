@@ -47,10 +47,11 @@ popup has a button to retry at once.
   make a quiet tab jump to full volume. After that they return to full
   volume, and the values come back when the app starts again. Mutes stay,
   since the browser shows and controls them itself.
-- **YouTube is synced.** On youtube.com the tab's slider in Crosspoint is
-  YouTube's own volume slider: moving either one moves the other. Other
-  sites keep a separate volume stage, because their players do not offer a
-  dependable way to set their volume from outside.
+- **Some sites are synced.** On YouTube, YouTube Music, Twitch, Vimeo, Apple
+  Music and Apple Podcasts the tab's slider in Crosspoint is the site's own
+  volume slider: moving either one moves the other. Other sites keep a
+  separate volume stage, because their players do not offer a dependable way
+  to set their volume from outside. See [Synced sites](#synced-sites).
 - Crosspoint keeps this folder up to date and tells the extension when it
   ships a newer version. The extension then reloads itself and keeps the
   tab volumes.
@@ -71,6 +72,8 @@ sound inside the page:
   the tab's volume from the background worker and hands it to `page.js`.
 - `background.js` keeps the connection to the app, watches the tabs and stores
   the volumes for the browser session.
+- `sites.js` is the table of synced sites. It is loaded in front of each of
+  the three.
 
 Known gaps of this approach:
 
@@ -81,6 +84,51 @@ Known gaps of this approach:
   the stored value has arrived in the new page.
 - Sound that does not come from a media element or Web Audio in the page (for
   example speech synthesis) is not affected.
+
+## Synced sites
+
+Everything a synced site needs is one entry in the `SITES` list of
+`sites.js`: its name, its domains, and its player. Nothing else in the
+extension names a site. Take the entry out and the site is back on the
+separate volume stage.
+
+```js
+{
+  name: 'Twitch',
+  hosts: ['twitch.tv'],
+  player: mediaElement({
+    within: '[data-a-target="video-player"]',
+    input: '[data-a-target="player-volume-slider"]',
+  }),
+},
+```
+
+A player is four functions: `find()` the player on the page, `read()` its
+volume, mute and whether it plays, `write()` a volume, and optionally
+`watch()` for changes. Three kinds are there to build on:
+
+- `mediaElement({ within, media, input, toSite, fromSite })` for players
+  around a `<video>` or `<audio>`. Without `input` the volume is set on the
+  element, which is enough where the player's slider follows its element
+  (Vimeo). With `input`, the selector of the player's own
+  `<input type="range">`, the volume is set by moving that slider, for players
+  that keep their own volume and reset the element to it (Twitch).
+- `youtube` and `youtubeMusic` for YouTube's player functions.
+- `musicKit` for Apple's web players.
+
+A site fits if its player is in the top frame of the tab, takes a volume from
+outside and keeps it, and its own slider follows. To check a candidate, open
+it, set the volume from the developer console the way the kind would, and see
+whether the site's slider moves and stays there after the next track.
+
+Looked at and left out: SoundCloud (its slider is not an input and nothing
+else sets the volume), Kick (resets the volume and shows no slider to move
+while the controls are hidden), Dailymotion (the player sits in a frame from
+another address), Bandcamp (has no volume slider to sync with). Spotify,
+Netflix and other sites behind a sign-in have not been looked at.
+
+If a site changes its page so that its player is no longer found, the tab
+falls back to the separate volume stage; nothing breaks.
 
 ## Permissions
 

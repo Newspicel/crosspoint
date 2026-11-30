@@ -25,7 +25,8 @@ output is a column. Put a pin where two should meet.
   unused, and closed to every other app. AirPods with their microphone off
   cannot drop into call quality.
 - **Browser tabs.** A small extension gives every playing tab in a Chromium
-  browser its own volume. On YouTube it is YouTube's own slider.
+  browser its own volume. On YouTube, YouTube Music, Twitch, Vimeo, Apple
+  Music and Apple Podcasts it is the site's own slider.
 - **AirPods.** Battery of both earbuds and the case right in the panel,
   listening mode in the output's controls.
 - **Yours.** An accent colour of your choice, and a button in the panel
@@ -95,6 +96,10 @@ node Extension/test/restart.test.js Extension/background.js
 
 ```bash
 node Extension/test/youtube.test.js Extension
+```
+
+```bash
+node Extension/test/sites.test.js Extension
 ```
 
 Every push runs these on GitHub (`.github/workflows/tests.yml`).

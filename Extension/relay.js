@@ -22,10 +22,12 @@
   let gain = null;
   /** True once the extension that put this copy here was reloaded or removed. */
   let orphaned = false;
-  // Only the top frame of a synced site has a player to report; page.js and
-  // the background apply the same rule. Checked here as well, so that no
-  // other page can start the extension's worker by sending reports.
-  const reportsPlayer = window === window.top && /(^|\.)youtube\.com$/.test(location.hostname);
+  // Only the top frame of a synced site (sites.js, which ran right before
+  // this file) has a player to report; page.js and the background apply the
+  // same rule. Checked here as well, so that no other page can start the
+  // extension's worker by sending reports.
+  const sites = globalThis['__crosspoint_sites_786a961a2be057e38ca51e90'];
+  const reportsPlayer = window === window.top && Boolean(sites && sites.siteFor(location.hostname));
 
   function publish() {
     if (orphaned || gain === null) return;
@@ -82,7 +84,8 @@
     retire();
   }
 
-  // The page's own player reports its volume; pass it on to the extension.
+  // The page's own player reports its volume, or that it is gone; pass it on
+  // to the extension.
   function passOnReport(event) {
     if (orphaned) return;
     let report;
@@ -91,14 +94,22 @@
     } catch (error) {
       return;
     }
-    if (!report || typeof report.volume !== 'number' || !Number.isFinite(report.volume)) return;
-    try {
-      chrome.runtime.sendMessage({
+    let message;
+    if (report && report.gone === true) {
+      // The site has no player on this page (any more).
+      message = { type: PAGE_VOLUME_MESSAGE, gone: true };
+    } else if (report && typeof report.volume === 'number' && Number.isFinite(report.volume)) {
+      message = {
         type: PAGE_VOLUME_MESSAGE,
         volume: Math.min(1, Math.max(0, report.volume)),
         muted: report.muted === true,
         playing: report.playing === true,
-      }).catch(() => {});
+      };
+    } else {
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(message).catch(() => {});
     } catch (error) {
       retire();
     }

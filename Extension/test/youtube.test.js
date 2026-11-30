@@ -29,6 +29,7 @@ async function background() {
   const ctx = { chrome, console, URL, Promise, Number, Math, JSON, Object, Map, Set, String, Boolean, Array, Date,
     setTimeout: (f) => { timers.push(f); return timers.length; }, clearTimeout: id => { timers[id - 1] = null; } };
   vm.createContext(ctx);
+  ctx.importScripts = (file) => vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(dir, 'background.js'), 'utf8'), ctx);
   const settle = async () => { for (let round = 0; round < 6; round++) { await tick(); const due = timers; timers = []; due.forEach(f => f && f()); } await tick(); };
   const lastTabs = () => { const s = [...port.posted].reverse().find(m => m.type === 'tabs'); return s ? s.tabs : null; };
@@ -115,6 +116,7 @@ async function wokenByNavigation() {
   const ctx = { chrome, console, URL, Promise, Number, Math, JSON, Object, Map, Set, String, Boolean, Array, Date,
     setTimeout: (f) => { timers.push(f); return timers.length; }, clearTimeout: id => { timers[id - 1] = null; } };
   vm.createContext(ctx);
+  ctx.importScripts = (file) => vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(path.join(dir, 'background.js'), 'utf8'), ctx);
   // The event that woke the worker arrives before it has read its storage.
   onUpdated(7, { url: 'https://example.com/' }, tabs[0]);
@@ -129,23 +131,29 @@ async function wokenByNavigation() {
 
 // ---- the script inside the page -------------------------------------------
 async function page() {
-  const document = new EventTarget();
+  const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
   const calls = [];
   const player = { volume: 40, muted: false,
     getVolume() { return this.volume; }, setVolume(v) { calls.push('setVolume ' + v); this.volume = v; },
     state: 1, getPlayerState() { return this.state; },
     isMuted() { return this.muted; }, unMute() { calls.push('unMute'); this.muted = false; } };
-  document.getElementById = id => (id === 'movie_player' ? player : null);
-  document.querySelectorAll = () => [];
-  const window = { document, location: { hostname: 'www.youtube.com' } };
-  window.top = window; window.window = window;
-  const reports = [];
-  const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
-  document.addEventListener(EVENT + '-page-volume', e => reports.push(JSON.parse(e.detail)));
-  const ctx = { window, document, location: window.location, CustomEvent, console, JSON, Math, Number, Object, WeakMap, WeakSet, Set, Array,
-    setTimeout: (f) => { setImmediate(f); }, WeakRef, FinalizationRegistry };
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(dir, 'page.js'), 'utf8'), ctx);
+  // The content scripts of one world run in the order the manifest lists them.
+  const load = (hostname) => {
+    const document = new EventTarget();
+    document.getElementById = id => (id === 'movie_player' ? player : null);
+    document.querySelector = () => null;
+    document.querySelectorAll = () => [];
+    const window = { document, location: { hostname } };
+    window.top = window; window.window = window;
+    const reports = [];
+    document.addEventListener(EVENT + '-page-volume', e => reports.push(JSON.parse(e.detail)));
+    const ctx = { window, document, location: window.location, CustomEvent, Event, console, JSON, Math, Number, Object, WeakMap, WeakSet, Set, Array,
+      setTimeout: (f) => { setImmediate(f); }, setInterval() {}, WeakRef, FinalizationRegistry };
+    vm.createContext(ctx);
+    for (const file of ['sites.js', 'page.js']) vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx);
+    return { document, reports };
+  };
+  const { document, reports } = load('www.youtube.com');
 
   document.dispatchEvent(new CustomEvent('volumechange'));
   await tick();
@@ -170,11 +178,12 @@ async function page() {
   check("a volume from the app unmutes and sets the player", calls.join(', ') === 'unMute, setVolume 80');
   check('and the page reports what the player now has', reports[reports.length - 1].volume === 0.8 && reports[reports.length - 1].muted === false);
 
-  window.location.hostname = 'example.com';
+  const elsewhere = load('example.com');
   calls.length = 0;
-  document.dispatchEvent(new CustomEvent(EVENT + '-set-page-volume', { detail: 0.2 }));
+  elsewhere.document.dispatchEvent(new CustomEvent(EVENT + '-set-page-volume', { detail: 0.2 }));
+  elsewhere.document.dispatchEvent(new CustomEvent('volumechange'));
   await tick();
-  check('on any other site the player is left alone', calls.length === 0);
+  check('on any other site the player is left alone', calls.length === 0 && elsewhere.reports.length === 0);
 }
 
 // ---- the script between the page and the extension --------------------------
@@ -195,7 +204,7 @@ async function relay() {
       onMessage: { addListener() {} } } };
     const ctx = { document, window, location: { hostname }, chrome, CustomEvent, JSON, Math, Number, Promise };
     vm.createContext(ctx);
-    vm.runInContext(fs.readFileSync(path.join(dir, 'relay.js'), 'utf8'), ctx);
+    for (const file of ['sites.js', 'relay.js']) vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), ctx);
     const report = (volume) => document.dispatchEvent(
       new CustomEvent(EVENT + '-page-volume', { detail: JSON.stringify({ volume, muted: false, playing: true }) }));
     return { report, reports: () => sent.filter(m => m.type === 'crosspoint:pageVolume'), attempts: () => attempts };

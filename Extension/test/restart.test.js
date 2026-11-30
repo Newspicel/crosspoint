@@ -33,6 +33,8 @@ const ctx = { chrome, console, URL, Promise, Number, Math, JSON, Object, Map, Se
   Date: class extends Date { static now() { return now; } },
   setTimeout: (f, ms) => { timers.push({ f, at: now + (ms || 0) }); return timers.length; }, clearTimeout: id => { if (timers[id - 1]) timers[id - 1].f = null; } };
 vm.createContext(ctx);
+// The worker loads the table of synced sites from the file next to it.
+ctx.importScripts = (file) => vm.runInContext(fs.readFileSync(require('path').join(require('path').dirname(process.argv[2]), file), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 const tick = () => new Promise(r => setImmediate(r));
 async function advance(ms) {

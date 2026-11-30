@@ -19,6 +19,17 @@
   const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
   const READY_EVENT = EVENT + '-ready';
 
+  // sites.js ran right before this file and left the table of synced sites.
+  // Take it away at once: this is the page's world, and the page has no
+  // business with it.
+  const SITES = '__crosspoint_sites_786a961a2be057e38ca51e90';
+  const siteTable = globalThis[SITES];
+  try {
+    delete globalThis[SITES];
+  } catch (error) {
+    // Stays where it is.
+  }
+
   // Injected twice (extension reloaded while the page stayed open): the first
   // copy keeps working, it listens for the same event.
   if (window[MARK]) return;
@@ -391,84 +402,101 @@
   // ---------------------------------------------------------------------
   //
   // On most pages the tab gain is a separate stage the page never notices.
-  // That cannot be turned into "the page's own slider" in general: a player
-  // owns its volume and overrides what is set from outside. Where a player
-  // offers a way to set its volume properly, the two are synced instead:
-  // the slider in Crosspoint is the player's slider. YouTube is one of
-  // those; its player element has getVolume/setVolume/isMuted/unMute.
+  // On the sites listed in sites.js the slider in Crosspoint is the player's
+  // own slider instead. Which sites those are and how each player is read
+  // and set is all in that file; here is only the talking to relay.js.
 
   const SYNC_REPORT = EVENT + '-page-volume';
   const SYNC_SET = EVENT + '-set-page-volume';
+  /** What is reported while the site has no player on the page. */
+  const GONE = JSON.stringify({ gone: true });
+  /** How often the player is looked at when nothing else gave a reason to. */
+  const LOOK_EVERY_MS = 2000;
 
-  function syncedPlayer() {
-    if (window !== window.top) return null; // An embedded player belongs to the page around it.
-    if (!/(^|\.)youtube\.com$/.test(location.hostname)) return null;
-    const player = document.getElementById('movie_player');
-    return player && typeof player.getVolume === 'function' && typeof player.setVolume === 'function'
-      ? player
-      : null;
-  }
+  // An embedded player belongs to the page around it.
+  const site = siteTable && window === window.top ? siteTable.siteFor(location.hostname) : null;
 
-  let lastReport = null;
+  if (site) {
+    const player = site.player;
+    const watched = new WeakSet();
+    /** The last report sent; undefined until one has to be sent whatever it says. */
+    let lastReport;
 
-  function reportPageVolume() {
-    const player = syncedPlayer();
-    if (!player) return;
-    let volume;
-    let muted = false;
-    let playing = false;
-    try {
-      volume = player.getVolume() / 100;
-      muted = typeof player.isMuted === 'function' && player.isMuted() === true;
-      // 1 = playing, 3 = buffering. The browser stops calling a tab
-      // "audible" once it is silent, so at volume 0 this is the only sign
-      // that the tab is in use and should stay within reach.
-      const state = typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
-      playing = state === 1 || state === 3;
-    } catch (error) {
-      return;
-    }
-    if (!Number.isFinite(volume)) return;
-    volume = Math.min(1, Math.max(0, volume));
-    const report = JSON.stringify({ volume, muted, playing });
-    if (report === lastReport) return;
-    lastReport = report;
-    // A string survives the trip between the two JavaScript worlds as is.
-    document.dispatchEvent(new CustomEvent(SYNC_REPORT, { detail: report }));
-  }
+    const send = (report) => {
+      if (report === lastReport) return;
+      lastReport = report;
+      // A string survives the trip between the two JavaScript worlds as is.
+      document.dispatchEvent(new CustomEvent(SYNC_REPORT, { detail: report }));
+    };
 
-  document.addEventListener(SYNC_SET, (event) => {
-    const value = Number(event.detail);
-    const player = syncedPlayer();
-    if (!player || !Number.isFinite(value)) return;
-    try {
-      const volume = Math.min(1, Math.max(0, value));
-      if (volume > 0 && typeof player.isMuted === 'function' && player.isMuted() && typeof player.unMute === 'function') {
-        player.unMute();
+    const reportPageVolume = () => {
+      let found;
+      let state = null;
+      try {
+        found = player.find();
+        if (found) {
+          if (typeof player.watch === 'function' && !watched.has(found)) {
+            watched.add(found);
+            player.watch(found, reportSoon);
+          }
+          state = player.read(found);
+        }
+      } catch (error) {
+        return; // The player changed under us; the next look tells the truth.
       }
-      player.setVolume(Math.round(volume * 100));
-    } catch (error) {
-      // The player changed under us; the next report tells the truth.
-    }
-    lastReport = null;
-    setTimeout(reportPageVolume, 60);
-  }, true);
+      if (!found) {
+        // No player (any more): the tab goes back to the separate stage, and
+        // the volume of a player that is gone is not shown for this page.
+        send(GONE);
+        return;
+      }
+      if (!state || !Number.isFinite(state.volume)) return;
+      // Players that store 32-bit numbers hand back 0.30000001 for 0.3.
+      const volume = Math.round(Math.min(1, Math.max(0, state.volume)) * 1000) / 1000;
+      // `playing` matters at volume 0: the browser stops calling a tab
+      // "audible" once it is silent, so this is the only sign that the tab is
+      // in use and should stay within reach.
+      send(JSON.stringify({ volume, muted: state.muted === true, playing: state.playing === true }));
+    };
 
-  // The player's slider, its mute button and its keyboard shortcuts all end
-  // in a volumechange on the video element.
-  document.addEventListener('volumechange', reportPageVolume, true);
-  // The player appears late, and YouTube swaps pages without reloading.
-  for (const type of ['play', 'playing', 'pause', 'ended']) {
-    document.addEventListener(type, () => setTimeout(reportPageVolume, 0), true);
+    function reportSoon() {
+      setTimeout(reportPageVolume, 0);
+    }
+
+    const reportAnew = () => {
+      lastReport = undefined;
+      reportPageVolume();
+    };
+
+    document.addEventListener(SYNC_SET, (event) => {
+      const value = Number(event.detail);
+      if (!Number.isFinite(value)) return;
+      try {
+        const found = player.find();
+        if (found) player.write(found, Math.min(1, Math.max(0, value)));
+      } catch (error) {
+        // The player changed under us; the next report tells the truth.
+      }
+      // The app shows what it asked for; say what the player made of it.
+      lastReport = undefined;
+      setTimeout(reportPageVolume, 60);
+    }, true);
+
+    // A player's slider, its mute button and its keyboard shortcuts all end
+    // in a volumechange on its media element.
+    document.addEventListener('volumechange', reportPageVolume, true);
+    for (const type of ['play', 'playing', 'pause', 'ended', 'emptied']) {
+      document.addEventListener(type, reportSoon, true);
+    }
+    for (const type of player.events || []) {
+      document.addEventListener(type, reportAnew, true);
+    }
+    document.addEventListener(READY_EVENT + '-relay', reportAnew, true);
+
+    // Players appear late, pages are swapped without reloading, and not every
+    // player says when something changed. An unchanged state is not sent.
+    if (typeof setInterval === 'function') setInterval(reportPageVolume, LOOK_EVERY_MS);
   }
-  document.addEventListener('yt-navigate-finish', () => {
-    lastReport = null;
-    reportPageVolume();
-  }, true);
-  document.addEventListener(READY_EVENT + '-relay', () => {
-    lastReport = null;
-    reportPageVolume();
-  }, true);
 
   // Tell relay.js we are listening, in case it got the gain before we existed.
   document.dispatchEvent(new CustomEvent(READY_EVENT));
