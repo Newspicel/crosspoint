@@ -1,0 +1,463 @@
+// Crosspoint: background service worker.
+//
+// Keeps a native messaging port to the Crosspoint app open (through the
+// CrosspointBridge host), reports audible tabs to it and applies the volume
+// and mute the app asks for.
+//
+//   extension -> app   {type:"tabs", tabs:[{id,title,host,audible,muted,volume,favIconUrl}]}
+//   app -> extension   {type:"hello"}                          the app is there
+//                      {type:"setTabVolume", tabId, volume}    0...1
+//                      {type:"setTabMuted", tabId, muted}
+//
+// Messages of an unknown type are ignored.
+'use strict';
+
+const HOST_NAME = 'app.crosspoint.bridge';
+const RECONNECT_ALARM = 'crosspoint-reconnect';
+const GAIN_MESSAGE = 'crosspoint:gain';
+const GET_GAIN_MESSAGE = 'crosspoint:getGain';
+const STATUS_MESSAGE = 'crosspoint:status';
+const RECONNECT_MESSAGE = 'crosspoint:reconnect';
+
+const SNAPSHOT_DELAY_MS = 100;
+/** Seconds to wait before reconnect attempt 1, 2, 3, … (the last one repeats). */
+const RETRY_DELAYS_S = [1, 2, 5, 15, 30, 60];
+/** chrome.alarms does not fire sooner than this. */
+const MIN_ALARM_S = 30;
+/** How long tabs keep their volume after the app went away, to bridge an app restart. */
+const RELEASE_DELAY_MS = 8000;
+
+const MAX_TITLE_LENGTH = 300;
+const MAX_FAVICON_URL_LENGTH = 2048;
+const VOLUME_KEY = 'volume:';
+
+/** The native messaging port, or null. Open does not mean the app answered yet. */
+let port = null;
+/** True once the app has sent something on the current port. */
+let appConnected = false;
+let lastError = '';
+
+/** tabId -> volume below 1. Mirrored in chrome.storage.session so it survives a worker restart. */
+const volumes = new Map();
+/**
+ * False while the app is gone: tabs then play at full volume, the stored
+ * volumes are kept and come back with the app. Mirrored in session storage.
+ */
+let gainsActive = false;
+let releaseTimer = null;
+
+let retryAttempt = 0;
+let retryTimer = null;
+
+let snapshotTimer = null;
+let snapshotQueue = Promise.resolve();
+/** JSON of the last snapshot sent on the current port. */
+let lastSnapshot = null;
+
+// ---------------------------------------------------------------------------
+// State that outlives the worker
+// ---------------------------------------------------------------------------
+
+let nextAttemptAt = 0;
+
+const ready = (async () => {
+  try {
+    const stored = await chrome.storage.session.get(null);
+    for (const [key, value] of Object.entries(stored)) {
+      if (!key.startsWith(VOLUME_KEY)) continue;
+      const tabId = Number(key.slice(VOLUME_KEY.length));
+      if (Number.isInteger(tabId) && typeof value === 'number' && value >= 0 && value < 1) {
+        volumes.set(tabId, value);
+      }
+    }
+    if (Number.isInteger(stored.retryAttempt) && stored.retryAttempt >= 0) retryAttempt = stored.retryAttempt;
+    if (typeof stored.nextAttemptAt === 'number') nextAttemptAt = stored.nextAttemptAt;
+    gainsActive = stored.gainsActive === true;
+  } catch (error) {
+    // Start empty.
+  }
+})();
+
+function storeSession(items) {
+  chrome.storage.session.set(items).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Per-tab volume
+// ---------------------------------------------------------------------------
+
+function effectiveGain(tabId) {
+  if (!gainsActive) return 1;
+  const volume = volumes.get(tabId);
+  return volume === undefined ? 1 : volume;
+}
+
+/** Sends the tab's gain to the relay script of every frame in the tab. */
+function pushGain(tabId) {
+  chrome.tabs.sendMessage(tabId, { type: GAIN_MESSAGE, gain: effectiveGain(tabId) }).catch(() => {
+    // No content script there (browser page, tab still loading, tab closed).
+  });
+}
+
+function pushAllGains() {
+  for (const tabId of volumes.keys()) pushGain(tabId);
+}
+
+function forgetVolume(tabId) {
+  if (!volumes.delete(tabId)) return;
+  chrome.storage.session.remove(VOLUME_KEY + tabId).catch(() => {});
+}
+
+async function setTabVolume(tabId, value) {
+  if (!Number.isInteger(tabId) || typeof value !== 'number' || !Number.isFinite(value)) return;
+  await ready;
+  const volume = Math.min(1, Math.max(0, value));
+  if (volume >= 0.999) {
+    forgetVolume(tabId);
+  } else {
+    volumes.set(tabId, volume);
+    storeSession({ [VOLUME_KEY + tabId]: volume });
+  }
+  pushGain(tabId);
+  scheduleSnapshot();
+}
+
+function setTabMuted(tabId, muted) {
+  if (!Number.isInteger(tabId) || typeof muted !== 'boolean') return;
+  // The mute change comes back through tabs.onUpdated and triggers a snapshot.
+  chrome.tabs.update(tabId, { muted }).catch(() => {});
+}
+
+function activateGains() {
+  clearTimeout(releaseTimer);
+  releaseTimer = null;
+  if (gainsActive) return;
+  gainsActive = true;
+  storeSession({ gainsActive });
+  pushAllGains();
+}
+
+/** Without the app nobody could turn a quiet tab up again, so let go after a moment. */
+function scheduleGainRelease() {
+  if (!gainsActive || releaseTimer !== null) return;
+  releaseTimer = setTimeout(() => {
+    releaseTimer = null;
+    if (appConnected) return;
+    gainsActive = false;
+    storeSession({ gainsActive });
+    pushAllGains();
+  }, RELEASE_DELAY_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Tab snapshot
+// ---------------------------------------------------------------------------
+
+function hostOf(url) {
+  if (typeof url !== 'string' || url === '') return '';
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.hostname.replace(/^www\./, '');
+  } catch (error) {
+    return '';
+  }
+}
+
+function cleanTitle(title) {
+  if (typeof title !== 'string') return '';
+  let text = title.slice(0, MAX_TITLE_LENGTH);
+  // Never end on half a surrogate pair; the app's JSON parser rejects those.
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) text = text.slice(0, -1);
+  return typeof text.toWellFormed === 'function' ? text.toWellFormed() : text;
+}
+
+/** Audible tabs plus tabs whose volume or mute is not the default. */
+async function buildSnapshot() {
+  await ready;
+  const tabs = await chrome.tabs.query({});
+  const existing = new Set();
+  const list = [];
+  for (const tab of tabs) {
+    if (!Number.isInteger(tab.id) || tab.id < 0) continue;
+    existing.add(tab.id);
+    const stored = volumes.get(tab.id);
+    const volume = stored === undefined ? 1 : stored;
+    const audible = tab.audible === true;
+    const muted = Boolean(tab.mutedInfo && tab.mutedInfo.muted);
+    if (!audible && !muted && volume === 1) continue;
+    const entry = {
+      id: tab.id,
+      title: cleanTitle(tab.title),
+      host: hostOf(tab.url || tab.pendingUrl),
+      audible,
+      muted,
+      volume,
+    };
+    if (typeof tab.favIconUrl === 'string' && tab.favIconUrl !== '' && tab.favIconUrl.length <= MAX_FAVICON_URL_LENGTH) {
+      entry.favIconUrl = tab.favIconUrl;
+    }
+    list.push(entry);
+  }
+  for (const tabId of [...volumes.keys()]) {
+    if (!existing.has(tabId)) forgetVolume(tabId);
+  }
+  return { type: 'tabs', tabs: list };
+}
+
+async function sendSnapshot() {
+  const current = port;
+  if (!current) return;
+  let snapshot;
+  try {
+    snapshot = await buildSnapshot();
+  } catch (error) {
+    return;
+  }
+  if (port !== current) return;
+  const encoded = JSON.stringify(snapshot);
+  if (encoded === lastSnapshot) return;
+  try {
+    current.postMessage(snapshot);
+    lastSnapshot = encoded;
+  } catch (error) {
+    // The port closed under us; onDisconnect takes care of it.
+  }
+}
+
+/** Snapshots are built one after the other so an older one can never overtake a newer one. */
+function sendSnapshotSoon() {
+  snapshotQueue = snapshotQueue.then(sendSnapshot, sendSnapshot);
+}
+
+/** Collects changes for 100 ms, then sends one full snapshot. */
+function scheduleSnapshot() {
+  if (!port || snapshotTimer !== null) return;
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = null;
+    sendSnapshotSoon();
+  }, SNAPSHOT_DELAY_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Connection to the app
+// ---------------------------------------------------------------------------
+
+function markAppConnected() {
+  if (appConnected) return;
+  appConnected = true;
+  lastError = '';
+  retryAttempt = 0;
+  nextAttemptAt = 0;
+  storeSession({ retryAttempt, nextAttemptAt });
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  chrome.alarms.clear(RECONNECT_ALARM).catch(() => {});
+  activateGains();
+}
+
+function handleAppMessage(message) {
+  if (!message || typeof message !== 'object') return;
+  markAppConnected();
+  switch (message.type) {
+    case 'setTabVolume':
+      setTabVolume(message.tabId, message.volume);
+      break;
+    case 'setTabMuted':
+      setTabMuted(message.tabId, message.muted);
+      break;
+    default:
+      break; // "hello" and anything newer than this extension.
+  }
+}
+
+function connect() {
+  if (port) return;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+
+  let opened;
+  try {
+    opened = chrome.runtime.connectNative(HOST_NAME);
+  } catch (error) {
+    lastError = String((error && error.message) || error);
+    scheduleReconnect();
+    return;
+  }
+  port = opened;
+  lastSnapshot = null;
+
+  opened.onMessage.addListener((message) => {
+    if (port === opened) handleAppMessage(message);
+  });
+  opened.onDisconnect.addListener(() => {
+    const error = chrome.runtime.lastError;
+    if (port !== opened) return;
+    lastError = (error && error.message) || '';
+    port = null;
+    lastSnapshot = null;
+    clearTimeout(snapshotTimer);
+    snapshotTimer = null;
+    if (appConnected) {
+      // The app was there a moment ago (quit or restart): start over quickly.
+      appConnected = false;
+      retryAttempt = 0;
+    }
+    scheduleGainRelease();
+    scheduleReconnect();
+  });
+
+  // The host queues this until it has reached the app.
+  sendSnapshotSoon();
+}
+
+/**
+ * Tries again later, with growing pauses. The alarm survives the worker being
+ * shut down; the timer covers the pauses that are shorter than an alarm can be.
+ */
+function scheduleReconnect() {
+  const delay = RETRY_DELAYS_S[Math.min(retryAttempt, RETRY_DELAYS_S.length - 1)];
+  retryAttempt += 1;
+  nextAttemptAt = Date.now() + delay * 1000;
+  storeSession({ retryAttempt, nextAttemptAt });
+  armReconnect(delay * 1000);
+}
+
+function armReconnect(delayMs) {
+  chrome.alarms.create(RECONNECT_ALARM, { when: Date.now() + Math.max(MIN_ALARM_S * 1000, delayMs) });
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  if (delayMs < MIN_ALARM_S * 1000) {
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, Math.max(0, delayMs));
+  }
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== RECONNECT_ALARM) return;
+  ready.then(() => {
+    if (!port) connect();
+  });
+});
+
+// Worker start: browser launch, install, or woken by an event after idling.
+ready.then(() => {
+  // The app was connected when the previous worker stopped. Unless it answers
+  // again shortly, let the tabs go back to full volume.
+  scheduleGainRelease();
+  const wait = nextAttemptAt - Date.now();
+  if (wait > 0 && wait <= RETRY_DELAYS_S[RETRY_DELAYS_S.length - 1] * 1000) {
+    armReconnect(wait); // Still inside a pause that an earlier worker started.
+  } else {
+    connect();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tab events
+// ---------------------------------------------------------------------------
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if ('audible' in changeInfo || 'mutedInfo' in changeInfo) {
+    scheduleSnapshot();
+    return;
+  }
+  if ('title' in changeInfo || 'favIconUrl' in changeInfo || 'url' in changeInfo) {
+    // Only tabs that are in the snapshot matter.
+    if (tab.audible || (tab.mutedInfo && tab.mutedInfo.muted) || volumes.has(tabId)) scheduleSnapshot();
+  }
+});
+
+chrome.tabs.onCreated.addListener(() => {
+  scheduleSnapshot();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  ready.then(() => {
+    forgetVolume(tabId);
+    scheduleSnapshot();
+  });
+});
+
+// A prerendered or restored page can take over under a new tab id.
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  ready.then(() => {
+    const volume = volumes.get(removedTabId);
+    if (volume !== undefined) {
+      forgetVolume(removedTabId);
+      volumes.set(addedTabId, volume);
+      storeSession({ [VOLUME_KEY + addedTabId]: volume });
+      pushGain(addedTabId);
+    }
+    scheduleSnapshot();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Messages from our own pages: relay.js in every frame, and the popup
+// ---------------------------------------------------------------------------
+
+function status() {
+  return {
+    state: appConnected ? 'connected' : port ? 'connecting' : 'disconnected',
+    error: lastError,
+  };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== 'object' || sender.id !== chrome.runtime.id) return false;
+  switch (message.type) {
+    case GET_GAIN_MESSAGE: {
+      // A frame just loaded and wants the gain of its tab.
+      const tabId = sender.tab && sender.tab.id;
+      ready.then(() => sendResponse({ gain: Number.isInteger(tabId) ? effectiveGain(tabId) : 1 }));
+      return true;
+    }
+    case STATUS_MESSAGE:
+      ready.then(() => sendResponse(status()));
+      return true;
+    case RECONNECT_MESSAGE:
+      ready.then(() => {
+        if (!port) {
+          retryAttempt = 0;
+          connect();
+        }
+        sendResponse(status());
+      });
+      return true;
+    default:
+      return false;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Install and browser start
+// ---------------------------------------------------------------------------
+
+// Registered so the worker starts with the browser and connects right away.
+chrome.runtime.onStartup.addListener(() => {});
+
+// Tabs that were open before the extension was installed (or reloaded) have
+// no content scripts yet. Put them in, so volume works without a page reload.
+chrome.runtime.onInstalled.addListener(async (details) => {
+  if (details.reason !== 'install' && details.reason !== 'update') return;
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch (error) {
+    return;
+  }
+  for (const tab of tabs) {
+    if (!Number.isInteger(tab.id) || tab.discarded || !/^(https?|file):/.test(tab.url || '')) continue;
+    const target = { tabId: tab.id, allFrames: true };
+    try {
+      await chrome.scripting.executeScript({ target, files: ['page.js'], world: 'MAIN', injectImmediately: true });
+      await chrome.scripting.executeScript({ target, files: ['relay.js'], injectImmediately: true });
+    } catch (error) {
+      // Pages the browser does not let extensions into.
+    }
+  }
+});

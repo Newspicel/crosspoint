@@ -1,0 +1,105 @@
+# Crosspoint
+
+A menu bar audio router for macOS. Every app and every microphone is a row,
+every output is a column, and a click on a crosspoint connects them.
+
+![Crosspoint in light mode](docs/panel-light.png)
+
+- Send any app or microphone to any number of outputs at once.
+- Volume and mute per app, with real names and icons (Minecraft, not `java`).
+- Virtual microphones that every app can record from, so you can send game
+  sound, music or a mix into Discord, OBS or a call.
+- "Primary" output and microphone follow a priority list. When your
+  headphones run out of battery, sound moves to the next device and comes
+  back when they return.
+- Optionally keeps the macOS default input and output on that list, so
+  connecting headphones no longer takes over the microphone.
+- Volume and mute per browser tab in Chromium browsers, through a small
+  extension.
+- Lives in the menu bar, starts at login, follows light and dark mode.
+
+Requires macOS 27 on Apple Silicon.
+
+## Build and run
+
+```bash
+Scripts/build-app.sh
+```
+
+```bash
+open build/Crosspoint.app
+```
+
+The first time you change a volume or a route, macOS asks for permission to
+record system audio. Microphones ask separately when you first route one.
+
+The build signs with your first "Apple Development" certificate if you have
+one, otherwise ad hoc. With an ad hoc signature macOS asks for the
+permissions again after every rebuild.
+
+### Virtual microphones
+
+The "Crosspoint Mic" devices come from a small audio driver. Install it from
+Settings in the app, or from the terminal:
+
+```bash
+Scripts/install-driver.sh
+```
+
+This needs an administrator password and restarts audio for a second.
+`Scripts/uninstall-driver.sh` removes it again.
+
+### Browser tabs
+
+In Settings, choose "Set up browsers", then "Export extension folder". In
+your browser open the extensions page, turn on Developer mode, choose "Load
+unpacked" and pick the exported folder.
+
+## How it works
+
+Apps are captured with Core Audio process taps. An app you have not touched
+is left completely alone. Once you change its volume or routing, its own
+output is silenced and Crosspoint replays it where the matrix says.
+
+Each connection has its own lock-free buffer. The reading side resamples
+and slowly adjusts its speed to hold a steady fill, which is what lets two
+devices with different sample rates and drifting clocks share one signal.
+
+| Part | Path | |
+|---|---|---|
+| RouteCore | `Sources/RouteCore` | Routing model, priority rules, app naming. No Apple APIs. |
+| RTAudio | `Sources/RTAudio` | Real-time mixer in C. |
+| AudioPlatform | `Sources/AudioPlatform` | Core Audio: devices, taps, apps. |
+| Crosspoint | `Sources/Crosspoint` | The menu bar app. |
+| BrowserBridge, CrosspointBridge | `Sources/` | Connection to the browser extension. |
+| Driver | `Driver/` | The virtual microphones. |
+| Extension | `Extension/` | Chromium extension. |
+
+`plan.md` has the design in more detail.
+
+## Limits
+
+- macOS exposes audio per app, not per window.
+- Browser tabs get volume and mute, not separate routing, and only in
+  Chromium browsers.
+- macOS has no per-app input setting. An app left on "Default" uses the
+  system default input; pick "Crosspoint Mic" in the app itself, or make it
+  the system default.
+
+## Development
+
+```bash
+swift test
+```
+
+```bash
+Driver/test/run.sh
+```
+
+`Crosspoint --diagnose` prints the devices and audio apps Core Audio
+reports. `Crosspoint --snapshot out.png [--light] [--settings]` renders the
+panel with sample content.
+
+## License
+
+MIT

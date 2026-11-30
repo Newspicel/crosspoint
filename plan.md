@@ -1,0 +1,122 @@
+# Crosspoint — plan
+
+A menu bar audio router for macOS 27 (Apple Silicon). Every app and every
+microphone is a row, every output is a column, a click on a crosspoint
+connects them. Open source, Swift, native.
+
+## What it does
+
+- **Matrix routing**: any source to any number of destinations at once.
+- **Per-app volume and mute**, real app names and icons (Minecraft, not `java`).
+- **Inputs too**: microphones and interfaces are sources like apps.
+- **Virtual microphones**: "Crosspoint Mic" / "Crosspoint Mic 2" show up as
+  inputs in every app (Discord, OBS, Zoom). Whatever you route into them is
+  what the other side hears.
+- **Survives device changes**: routes are stored by device identity. A device
+  that disappears goes dormant and comes back by itself. "Primary Output" and
+  "Primary Mic" are logical endpoints that follow a priority list, so dead
+  AirPods fall through to the next device.
+- **Keeps the system default where you want it**: optional enforcement of the
+  priority list as the macOS default input/output, so connecting AirPods no
+  longer hijacks the mic.
+- **Browser tabs**: a Chromium extension lists audible tabs under the browser
+  row with their own volume and mute.
+- **One stereo row per source.** Channel handling (stereo, mono, left only,
+  right only) is a per-source option instead of separate L/R rows.
+- Runs in the menu bar, starts at login.
+
+## How it is built
+
+| Part | Path | Language | Job |
+|---|---|---|---|
+| RouteCore | `Sources/RouteCore` | Swift, no Apple APIs | Routing model, priority resolution, persistence, app naming rules. The portable piece for a later port. |
+| RTAudio | `Sources/RTAudio` | C | Real-time safe mixer: lock-free ring buffers, resampler with drift correction, meters. Nothing allocates on the audio thread. |
+| AudioPlatform | `Sources/AudioPlatform` | Swift + Core Audio | Devices, process taps, app discovery, default-device control. Implements the platform side of RouteCore. |
+| BrowserBridge | `Sources/BrowserBridge` | Swift | Local socket server that the browser extension talks to. |
+| CrosspointBridge | `Sources/CrosspointBridge` | Swift CLI | Native messaging host started by the browser, relays to the app. |
+| Crosspoint | `Sources/Crosspoint` | SwiftUI + AppKit | Menu bar item, glass panel, matrix, settings. |
+| Driver | `Driver/` | C | Audio server plug-in providing the virtual microphones. |
+| Extension | `Extension/` | JS (Manifest V3) | Tab list and per-tab volume for Chromium browsers. |
+
+### Audio path
+
+```
+app ──process tap──┐                       ┌── output device (IOProc)
+mic ──device IOProc┼─► per-route ring ─────┼── output device
+                   │   (resample + gain)   └── Crosspoint Mic (driver)
+```
+
+- Apps are captured with Core Audio process taps (no injection, no
+  permissions beyond "System Audio Recording"). A managed app's tap is
+  `mutedWhenTapped`, so its original output is silent and we replay it where
+  the matrix says.
+- An app in its default state (100 %, only on Primary, Primary is the system
+  default) is not touched at all: zero added latency. Its tap is only used
+  for the level meter while the panel is open.
+- Every route owns a single-writer single-reader ring. The reader resamples
+  with cubic interpolation and nudges the ratio to hold a target fill, which
+  absorbs both sample-rate differences and clock drift between devices.
+- Topology changes swap pointers atomically; old routes are freed after a
+  grace period, never on the audio thread.
+
+### Limits set by macOS
+
+- Audio is exposed **per process**, not per window. A window cannot be
+  separated from its app.
+- Chromium plays all tabs through one process, so tabs get **volume and
+  mute** (through the extension) but not separate routing. Injecting code
+  into Chrome is blocked by code signing unless SIP is off, so the extension
+  is the only clean way. Electron apps (Discord, Slack) are separate apps and
+  work fully.
+- macOS has no per-app input setting. Apps left on "Default" follow the
+  system default input, which Crosspoint can point at a virtual mic.
+- The driver install needs an admin password once (`Scripts/install-driver.sh`).
+
+## Look and layout
+
+The panel is drawn as a pin matrix: a small hole wherever a connection can
+go, a pin where one is, and a thin wire from the source along its row,
+through the pin and up into the destination. A wire draws itself in that
+direction when you connect something.
+
+- Liquid glass panel under the menu bar icon. Closes on a click outside,
+  can be pinned. Follows light and dark mode.
+- Only system label colours plus the user's accent colour. App icons are
+  the only colourful things; orange and red appear only at the top of a
+  meter.
+- Rows: Primary Mic and microphones, then apps. Each row has icon, name, a
+  fader with a segmented meter under it, and mute. Browser tabs sit under
+  their browser.
+- Columns: Primary, physical outputs, virtual mics, with condensed vertical
+  labels. A click on a column opens its volume. Devices that hold routes
+  but are unplugged stay visible, dimmed, with dashed wires.
+- A pin's fill shows the level of that one connection (right-click to set).
+- The top-left corner holds pin and settings, and says where "Primary"
+  currently plays and records.
+- Settings: launch at login, keeping the system default on the priority
+  list, device priority (drag to reorder), driver, browsers, permissions.
+
+## Build order
+
+1. Skeleton, this plan, RouteCore with tests.
+2. RTAudio engine with tests (ring, resampler, mixing).
+3. AudioPlatform: devices, taps, process discovery, engine binding.
+4. App: status item, panel, matrix, settings, launch at login.
+5. Driver and its load test (in parallel).
+6. Extension, bridge host and bridge server (in parallel).
+7. App bundle script, signing, README.
+
+## Running it
+
+```bash
+Scripts/build-app.sh          # builds build/Crosspoint.app
+open build/Crosspoint.app
+Scripts/install-driver.sh     # optional, asks for the admin password
+```
+
+## Not in scope now
+
+- TeamSpeak plugins, per-tab routing, Safari tabs.
+- Other platforms. RouteCore and RTAudio have no Apple dependencies so a
+  port only replaces AudioPlatform and the UI.
+- Effects, recording, presets beyond the single saved state.

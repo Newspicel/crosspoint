@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "Crosspoint",
+  "description": "Lists audible tabs in the Crosspoint menu bar app and gives each tab its own volume and mute.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "120",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6DOLhdC3JOtTyJQt3geINTRrwYy+I276SzEAM5ZkRRfSE5l7/T8XZzQEAYph3mNbjvT4jtEnG0noFEXhiOCx1d4zcIKi3qWgFrNqQizyYB6d90tN6mGVxsRB5qul703RzRxZzFYv1xTfMtOq/NDlD+QgbG1ERPLrBVeqMFgQK0FFhEC8FMdUB/1Qzzvq6+OjoGROMyhoPaAaMJzK2leH0tjCB1N2lk20Xp/TcPmrRDquEkf7ogiEl1fsnhqG6Q4ggvKtZ+WfufcLQr93Nmgr3PeQ+Rkw97d2QG/kMNuRgciwb8u8IzL+mYIqoN8y1rYEqsYze7NwXJRT4qjHNc2dpQIDAQAB",
+  "permissions": ["tabs", "nativeMessaging", "storage", "alarms", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["relay.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "world": "ISOLATED"
+    }
+  ],
+  "action": {
+    "default_title": "Crosspoint",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

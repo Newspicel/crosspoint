@@ -1,0 +1,345 @@
+import CoreAudio
+import Foundation
+import RTAudio
+import RouteCore
+
+/// Peak levels, 0...1, published about 30 times a second while metering.
+public struct Levels: Sendable {
+    public var sources: [EndpointID: Float] = [:]
+    public var devices: [String: Float] = [:]
+    public init() {}
+}
+
+/// The Core Audio backend: watches devices and apps, and turns a
+/// `RoutingPlan` into taps, IOProcs and routes.
+///
+/// All Core Audio work happens on one private queue. The public properties
+/// are main-thread mirrors.
+public final class AudioEngine: RoutingBackend, @unchecked Sendable {
+    // MARK: Main-thread state
+
+    public private(set) var environment = Environment()
+    public private(set) var apps: [AudioApp] = []
+    public private(set) var levels = Levels()
+    public var onEnvironmentChanged: (() -> Void)?
+    public var onLevelsChanged: (() -> Void)?
+
+    // MARK: Engine-queue state
+
+    private let queue = DispatchQueue(label: "crosspoint.engine", qos: .userInitiated)
+    private var processes = ProcessCatalog()
+    private var currentApps: [AudioApp] = []
+    private var plan = RoutingPlan()
+    private var sinks: [String: SinkUnit] = [:]
+    private var captures: [EndpointID: CaptureUnit] = [:]
+    private var metering = false
+    private var meterTimer: DispatchSourceTimer?
+    private var systemListeners: [PropertyListener] = []
+    private var processListeners: [AudioObjectID: PropertyListener] = [:]
+    private var rateListeners: [AudioObjectID: PropertyListener] = [:]
+    private var refreshScheduled = false
+    private var started = false
+    private var defaultOutputUID: String?
+    /// Set when a tap-only aggregate turned out not to run on this system.
+    /// Taps then borrow the default output device as their clock.
+    private var tapsNeedClock = false
+
+    public init() {}
+
+    // MARK: Public API (any thread)
+
+    public func start() {
+        queue.async { [self] in
+            guard !started else { return }
+            started = true
+            let refresh: () -> Void = { [weak self] in self?.scheduleRefresh() }
+            for selector in [kAudioHardwarePropertyDevices,
+                             kAudioHardwarePropertyDefaultOutputDevice,
+                             kAudioHardwarePropertyDefaultInputDevice,
+                             kAudioHardwarePropertyProcessObjectList] {
+                if let listener = PropertyListener(object: .system, selector: selector, queue: queue, handler: refresh) {
+                    systemListeners.append(listener)
+                }
+            }
+            refreshEnvironment()
+        }
+    }
+
+    public func apply(_ plan: RoutingPlan) {
+        queue.async { [self] in
+            self.plan = plan
+            reconcile()
+        }
+    }
+
+    /// Level meters need taps on apps that are otherwise left alone, so they
+    /// only run while something is looking at them.
+    public func setMetering(_ enabled: Bool) {
+        queue.async { [self] in
+            guard metering != enabled else { return }
+            metering = enabled
+            if enabled {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(5))
+                timer.setEventHandler { [weak self] in self?.publishLevels() }
+                timer.resume()
+                meterTimer = timer
+            } else {
+                meterTimer?.cancel()
+                meterTimer = nil
+                DispatchQueue.main.async { [self] in
+                    levels = Levels()
+                    onLevelsChanged?()
+                }
+            }
+            reconcile()
+        }
+    }
+
+    /// Re-reads devices and apps. Call after a permission was granted.
+    public func refresh() {
+        queue.async { [self] in refreshEnvironment() }
+    }
+
+    /// Releases every tap so no app stays muted. Blocks until done.
+    public func shutdown() {
+        queue.sync {
+            meterTimer?.cancel()
+            meterTimer = nil
+            captures.removeAll()
+            sinks.removeAll()
+            rateListeners.removeAll()
+            processListeners.removeAll()
+            systemListeners.removeAll()
+        }
+    }
+
+    public func level(of source: EndpointID) -> Float { levels.sources[source] ?? 0 }
+    public func level(ofDevice uid: String) -> Float { levels.devices[uid] ?? 0 }
+
+    /// Plain-text listing of what Core Audio reports. For `--diagnose`.
+    public static func diagnosticReport() -> String {
+        let devices = DeviceCatalog.snapshot()
+        var catalog = ProcessCatalog()
+        _ = catalog.snapshot()
+        var lines: [String] = []
+        lines.append("Capture permission: \(AudioCapturePermission.status), microphone: \(MicrophonePermission.status)")
+        lines.append("Default output: \(devices.defaultOutputUID ?? "-"), default input: \(devices.defaultInputUID ?? "-")")
+        lines.append("Outputs:")
+        for device in devices.outputs {
+            lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.outputChannels) ch, \(Int(device.sampleRate)) Hz")
+        }
+        lines.append("Inputs:")
+        for device in devices.inputs {
+            lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.inputChannels) ch, \(Int(device.sampleRate)) Hz")
+        }
+        lines.append("Virtual microphones: \(devices.buses.isEmpty ? "driver not loaded" : devices.buses.map(\.name).joined(separator: ", "))")
+        lines.append("Audio processes (\(ProcessCatalog.processObjects().count) known to the system):")
+        for app in catalog.everything() {
+            lines.append("  \(app.isPlaying ? "▶" : " ") \(app.name)  <\(app.id.rawValue)>  pids \(app.pids)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: Environment
+
+    private func scheduleRefresh() {
+        // Device changes arrive in bursts; settle before rebuilding.
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(60)) { [self] in
+            refreshScheduled = false
+            refreshEnvironment()
+        }
+    }
+
+    private func refreshEnvironment() {
+        let devices = DeviceCatalog.snapshot()
+        defaultOutputUID = devices.defaultOutputUID
+        currentApps = processes.snapshot()
+        watchProcesses()
+
+        var environment = Environment()
+        environment.outputs = devices.outputs
+        environment.inputs = devices.inputs
+        environment.buses = devices.buses
+        environment.defaultOutputUID = devices.defaultOutputUID
+        environment.defaultInputUID = devices.defaultInputUID
+        environment.apps = currentApps.map { AppDescriptor(id: $0.id, name: $0.name, isPlaying: $0.isPlaying) }
+
+        let apps = currentApps
+        DispatchQueue.main.async { [self] in
+            let changed = self.environment != environment || self.apps != apps
+            self.environment = environment
+            self.apps = apps
+            if changed { onEnvironmentChanged?() }
+        }
+        // Devices may have come or gone under the current plan.
+        reconcile()
+    }
+
+    /// Follows every audio process so a row lights up the moment it plays.
+    private func watchProcesses() {
+        let objects = Set(ProcessCatalog.processObjects())
+        processListeners = processListeners.filter { objects.contains($0.key) }
+        for object in objects where processListeners[object] == nil {
+            processListeners[object] = PropertyListener(
+                object: object, selector: kAudioProcessPropertyIsRunningOutput, queue: queue
+            ) { [weak self] in self?.scheduleRefresh() }
+        }
+    }
+
+    // MARK: Reconciliation
+
+    private func reconcile() {
+        guard started else { return }
+        let appsByID = Dictionary(currentApps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let canCapture = AudioCapturePermission.status != .denied
+            && AudioCapturePermission.status != .notDetermined
+
+        // Drop anything whose device was replaced or changed its sample rate.
+        for (uid, sink) in sinks where !sink.isCurrent { removeSink(uid) }
+        for (id, capture) in captures where capture.lostClock { captures[id] = nil }
+        for (id, capture) in captures where !capture.isCurrent {
+            if capture.tap != nil {
+                capture.refreshSampleRate()
+            } else {
+                captures[id] = nil
+            }
+        }
+
+        var wanted: [EndpointID: SourcePlan] = [:]
+        for source in plan.sources {
+            switch source.kind {
+            case .app:
+                guard canCapture, let app = appsByID[source.id], !app.objectIDs.isEmpty else { continue }
+                if source.managed || (metering && app.isPlaying) { wanted[source.id] = source }
+            case .input:
+                if source.managed, MicrophonePermission.status == .authorized { wanted[source.id] = source }
+            }
+        }
+
+        for id in captures.keys where wanted[id] == nil { captures[id] = nil }
+
+        for (id, source) in wanted {
+            guard let capture = ensureCapture(for: source, app: appsByID[id]) else { continue }
+            capture.setChannelMode(source.channelMode)
+            let targets = Dictionary(source.routes.map { ($0.deviceUID, $0.gain) }, uniquingKeysWith: max)
+            for uid in capture.routes.keys where targets[uid] == nil { capture.disconnect(uid) }
+            for (uid, gain) in targets {
+                if let sink = ensureSink(uid) {
+                    capture.connect(to: sink, gain: gain)
+                } else {
+                    capture.disconnect(uid)
+                }
+            }
+        }
+
+        // Stop devices nothing plays into any more.
+        let used = Set(captures.values.flatMap { $0.routes.keys })
+        for uid in sinks.keys where !used.contains(uid) { removeSink(uid) }
+
+        watchSampleRates()
+
+        if let uid = plan.desiredDefaultOutputUID {
+            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
+        }
+        if let uid = plan.desiredDefaultInputUID {
+            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultInputDevice, uid: uid)
+        }
+    }
+
+    private func ensureCapture(for source: SourcePlan, app: AudioApp?) -> CaptureUnit? {
+        if let existing = captures[source.id] {
+            switch source.kind {
+            case .app:
+                guard let app, let tap = existing.tap else { return existing }
+                if tap.update(processes: app.objectIDs, muted: source.managed) { return existing }
+                captures[source.id] = nil   // could not be updated in place: rebuild below
+            case .input:
+                if existing.inputUID == source.captureDeviceUID { return existing }
+                captures[source.id] = nil
+            }
+        }
+        switch source.kind {
+        case .app:
+            guard let app else { return nil }
+            var capture = makeTapCapture(source, app)
+            if capture == nil, !tapsNeedClock {
+                log.notice("Tap without a clock device failed, retrying with one")
+                tapsNeedClock = true
+                capture = makeTapCapture(source, app)
+            }
+            guard let capture else { return nil }
+            captures[source.id] = capture
+            watch(capture)
+            return capture
+        case .input:
+            guard let uid = source.captureDeviceUID,
+                  let capture = CaptureUnit(id: source.id, inputUID: uid), capture.start()
+            else { return nil }
+            captures[source.id] = capture
+            return capture
+        }
+    }
+
+    private func makeTapCapture(_ source: SourcePlan, _ app: AudioApp) -> CaptureUnit? {
+        let clock = tapsNeedClock ? defaultOutputUID : nil
+        if tapsNeedClock, clock == nil { return nil }
+        guard let capture = CaptureUnit(id: source.id, name: app.name, processes: app.objectIDs,
+                                        muted: source.managed, clockUID: clock),
+              capture.start()
+        else { return nil }
+        return capture
+    }
+
+    /// A tap that was created fine but never delivers a single cycle would
+    /// leave its app muted and silent. Catch that and rebuild with a clock.
+    private func watch(_ capture: CaptureUnit) {
+        guard !tapsNeedClock else { return }
+        queue.asyncAfter(deadline: .now() + 1) { [self, weak capture] in
+            guard let capture, captures[capture.id] === capture, capture.cycles == 0, !tapsNeedClock else { return }
+            log.notice("Tap delivered no audio cycles, switching to clocked taps")
+            tapsNeedClock = true
+            for (id, unit) in captures where unit.tap != nil { captures[id] = nil }
+            reconcile()
+        }
+    }
+
+    private func ensureSink(_ uid: String) -> SinkUnit? {
+        if let sink = sinks[uid] { return sink }
+        guard let sink = SinkUnit(uid: uid), sink.start() else { return nil }
+        sinks[uid] = sink
+        return sink
+    }
+
+    private func removeSink(_ uid: String) {
+        for capture in captures.values { capture.disconnect(uid) }
+        sinks[uid] = nil
+    }
+
+    /// A device that switches sample rate (AirPods going into call mode)
+    /// needs its routes rebuilt, or everything on it changes pitch.
+    private func watchSampleRates() {
+        var devices = Set(sinks.values.map(\.unit.deviceID))
+        devices.formUnion(captures.values.map(\.unit.deviceID))
+        rateListeners = rateListeners.filter { devices.contains($0.key) }
+        for device in devices where rateListeners[device] == nil {
+            rateListeners[device] = PropertyListener(
+                object: device, selector: kAudioDevicePropertyNominalSampleRate, queue: queue
+            ) { [weak self] in self?.reconcile() }
+        }
+    }
+
+    // MARK: Meters
+
+    private func publishLevels() {
+        var levels = Levels()
+        for (id, capture) in captures { levels.sources[id] = capture.peak }
+        for (uid, sink) in sinks { levels.devices[uid] = cp_sink_take_peak(sink.sink) }
+        DispatchQueue.main.async { [self] in
+            self.levels = levels
+            onLevelsChanged?()
+        }
+    }
+}

@@ -1,0 +1,187 @@
+import AppKit
+import SwiftUI
+
+/// The floating panel. Borderless and non-activating, so opening it does
+/// not take focus away from the app the user is working in.
+final class MatrixPanel: NSPanel {
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                   styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+                   backing: .buffered, defer: true)
+        isFloatingPanel = true
+        level = .statusBar
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        animationBehavior = .none
+    }
+
+    override var canBecomeKey: Bool { true }
+}
+
+@MainActor
+final class StatusItemController: NSObject {
+    private let model: AppModel
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let panel = MatrixPanel()
+    private var hosting: NSHostingView<PanelRootView>!
+    private var outsideClickMonitor: Any?
+    private var showAttempts = 0
+    private var contentSize: CGSize = .zero
+
+    init(model: AppModel) {
+        self.model = model
+        super.init()
+
+        if let button = statusItem.button {
+            button.image = Self.menuBarImage()
+            button.setAccessibilityLabel("Crosspoint")
+            button.target = self
+            button.action = #selector(statusItemClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        hosting = NSHostingView(rootView: PanelRootView(
+            model: model,
+            close: { [weak self] in self?.hide() },
+            quit: { NSApp.terminate(nil) },
+            onSizeChange: { [weak self] size in self?.contentSizeChanged(size) }))
+
+        // Liquid glass behind the content. A little of the window colour is
+        // mixed in so text stays readable over a busy desktop in both modes.
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = Layout.corner
+        glass.tintColor = NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return dark ? NSColor(white: 0.08, alpha: 0.5) : NSColor(white: 1, alpha: 0.55)
+        }
+        glass.contentView = hosting
+        panel.contentView = glass
+    }
+
+    /// The menu bar glyph: a small pin matrix with one diagonal connected.
+    private static func menuBarImage() -> NSImage {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            NSColor.black.setFill()
+            for row in 0..<3 {
+                for column in 0..<3 {
+                    let connected = row == column
+                    let radius: CGFloat = connected ? 2.6 : 1.1
+                    let center = NSPoint(x: 3.5 + CGFloat(column) * 5.5, y: 3.5 + CGFloat(2 - row) * 5.5)
+                    NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                                width: radius * 2, height: radius * 2)).fill()
+                }
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    var isVisible: Bool { panel.isVisible }
+
+    @objc private func statusItemClicked() {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            showMenu()
+        } else {
+            isVisible ? hide() : show()
+        }
+    }
+
+    private func showMenu() {
+        let menu = NSMenu()
+        menu.addItem(withTitle: isVisible ? "Hide Crosspoint" : "Show Crosspoint",
+                     action: #selector(togglePanel), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Crosspoint", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func togglePanel() {
+        isVisible ? hide() : show()
+    }
+
+    func show() {
+        // Right after launch macOS has not placed the icon yet; wait for it,
+        // or the panel would open in the wrong spot.
+        if (statusItem.button?.window?.frame.height ?? 0) == 0, showAttempts < 20 {
+            showAttempts += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.show() }
+            return
+        }
+        showAttempts = 0
+        guard !panel.isVisible else { return }
+        model.panelVisibilityChanged(true)
+        layoutPanel(animated: false)
+        panel.alphaValue = 0
+        let target = panel.frame
+        panel.setFrame(target.offsetBy(dx: 0, dy: 8), display: false)
+        panel.makeKeyAndOrderFront(nil)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1
+            panel.animator().setFrame(target, display: true)
+        }
+        statusItem.button?.highlight(true)
+
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.model.isPinned else { return }
+                self.hide()
+            }
+        }
+    }
+
+    func hide() {
+        guard panel.isVisible else { return }
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
+        statusItem.button?.highlight(false)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                self?.panel.orderOut(nil)
+                self?.model.panelVisibilityChanged(false)
+            }
+        })
+    }
+
+    private func contentSizeChanged(_ size: CGSize) {
+        contentSize = size
+        if panel.isVisible { layoutPanel(animated: true) }
+    }
+
+    /// Hangs the panel under the menu bar icon, kept inside the screen.
+    private func layoutPanel(animated: Bool) {
+        var size = contentSize
+        if size.width < 1 || size.height < 1 {
+            hosting.layoutSubtreeIfNeeded()
+            size = hosting.fittingSize
+        }
+        guard size.width > 0, size.height > 0 else { return }
+
+        let buttonFrame = statusItem.button?.window?.frame
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let anchorX = buttonFrame?.midX ?? visible.maxX - size.width / 2 - 12
+        let top = (buttonFrame?.minY ?? visible.maxY) - 6
+        var x = anchorX - size.width / 2
+        x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
+        let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
+        guard frame != panel.frame else { return }
+        panel.setFrame(frame, display: true, animate: animated && panel.isVisible)
+    }
+}

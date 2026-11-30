@@ -1,0 +1,318 @@
+import CoreAudio
+import Foundation
+import RTAudio
+import RouteCore
+
+/// One IOProc on a device. Owns the real-time context the proc runs with.
+final class IOUnit {
+    let deviceID: AudioObjectID
+    let io: OpaquePointer
+    private var procID: AudioDeviceIOProcID?
+    private var started = false
+
+    // The initialisers in this file create every resource in locals first
+    // and assign the stored properties last. A failable initialiser that
+    // fails after the object is complete runs `deinit`, which would release
+    // the same resource a second time.
+    init?(deviceID: AudioObjectID) {
+        guard let io = cp_io_create() else { return nil }
+        var procID: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcID(deviceID, cp_io_proc, UnsafeMutableRawPointer(io), &procID)
+        guard status == noErr, let procID else {
+            log.error("IOProc creation failed on device \(deviceID): \(status)")
+            cp_io_destroy(io)
+            return nil
+        }
+        self.deviceID = deviceID
+        self.io = io
+        self.procID = procID
+    }
+
+    func start() -> Bool {
+        guard !started, let procID else { return started }
+        let status = AudioDeviceStart(deviceID, procID)
+        if status != noErr { log.error("AudioDeviceStart failed on device \(self.deviceID): \(status)") }
+        started = status == noErr
+        return started
+    }
+
+    /// Stops the proc and waits until the audio thread has left it.
+    func stop() {
+        guard let procID else { return }
+        if started { AudioDeviceStop(deviceID, procID) }
+        AudioDeviceDestroyIOProcID(deviceID, procID)
+        self.procID = nil
+        started = false
+        cp_io_wait_cycle(io)
+    }
+
+    var sampleRate: Double {
+        deviceID.read(kAudioDevicePropertyNominalSampleRate, default: Float64(0))
+    }
+
+    var bufferFrames: UInt32 {
+        deviceID.read(kAudioDevicePropertyBufferFrameSize, default: UInt32(512))
+    }
+
+    deinit {
+        stop()
+        cp_io_destroy(io)
+    }
+}
+
+/// An output device we mix into.
+final class SinkUnit {
+    let uid: String
+    let unit: IOUnit
+    let sink: OpaquePointer
+    let sampleRate: Double
+    let bufferFrames: UInt32
+
+    init?(uid: String) {
+        guard let deviceID = AudioObjectID.device(forUID: uid),
+              let unit = IOUnit(deviceID: deviceID)
+        else { return nil }
+        let channels = deviceID.channelCount(scope: kAudioObjectPropertyScopeOutput)
+        let rate = unit.sampleRate
+        guard channels > 0, rate > 0, let sink = cp_sink_create() else { return nil }
+
+        // Multichannel interfaces say which pair is "the" stereo output.
+        var pair = deviceID.readArray(kAudioDevicePropertyPreferredChannelsForStereo,
+                                      scope: kAudioObjectPropertyScopeOutput, of: UInt32.self)
+        if pair.count != 2 || pair.contains(where: { $0 == 0 || Int($0) > channels }) { pair = [1, 2] }
+        let left = pair[0] - 1
+        let right = channels > 1 ? pair[1] - 1 : left   // same index means mono
+        cp_io_set_output_channels(unit.io, left, right)
+        cp_io_set_sink(unit.io, sink)
+
+        self.uid = uid
+        self.unit = unit
+        self.sink = sink
+        sampleRate = rate
+        bufferFrames = unit.bufferFrames
+    }
+
+    func start() -> Bool { unit.start() }
+
+    var isCurrent: Bool {
+        AudioObjectID.device(forUID: uid) == unit.deviceID && unit.sampleRate == sampleRate
+    }
+
+    deinit {
+        unit.stop()
+        cp_sink_destroy(sink)
+    }
+}
+
+/// A process tap plus the private aggregate device that delivers its audio.
+final class ProcessTap {
+    let tapID: AudioObjectID
+    let aggregateID: AudioObjectID
+    private(set) var processes: [AudioObjectID]
+    private(set) var muted: Bool
+    private let description: CATapDescription
+
+    /// `clockUID` adds a real device to the aggregate as its clock. Without
+    /// it the aggregate holds nothing but the tap, which keeps it independent
+    /// of any output staying connected.
+    init?(name: String, processes: [AudioObjectID], muted: Bool, clockUID: String?) {
+        let description = CATapDescription(stereoMixdownOfProcesses: processes)
+        description.uuid = UUID()
+        description.name = "Crosspoint: \(name)"
+        description.isPrivate = true
+        description.muteBehavior = muted ? .mutedWhenTapped : .unmuted
+
+        var tapID = AudioObjectID.unknown
+        var status = AudioHardwareCreateProcessTap(description, &tapID)
+        guard status == noErr, tapID != .unknown else {
+            log.error("Process tap for \(name, privacy: .public) failed: \(status)")
+            return nil
+        }
+
+        var aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Crosspoint Tap (\(name))",
+            kAudioAggregateDeviceUIDKey: CrosspointDriver.tapAggregatePrefix + UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[String: Any]](),
+            kAudioAggregateDeviceTapListKey: [[
+                kAudioSubTapUIDKey: description.uuid.uuidString,
+                kAudioSubTapDriftCompensationKey: true,
+            ]],
+        ]
+        if let clockUID {
+            aggregate[kAudioAggregateDeviceMainSubDeviceKey] = clockUID
+            aggregate[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: clockUID]]
+        }
+        var aggregateID = AudioObjectID.unknown
+        status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID)
+        guard status == noErr, aggregateID != .unknown else {
+            log.error("Tap aggregate for \(name, privacy: .public) failed: \(status)")
+            AudioHardwareDestroyProcessTap(tapID)
+            return nil
+        }
+        self.tapID = tapID
+        self.aggregateID = aggregateID
+        self.processes = processes
+        self.muted = muted
+        self.description = description
+    }
+
+    /// Changes which processes are captured or whether they are silenced,
+    /// without tearing the tap down.
+    func update(processes: [AudioObjectID], muted: Bool) -> Bool {
+        guard processes != self.processes || muted != self.muted else { return true }
+        description.processes = processes
+        description.muteBehavior = muted ? .mutedWhenTapped : .unmuted
+        do {
+            try AudioHardwareTap(id: tapID).setDescription(description)
+            self.processes = processes
+            self.muted = muted
+            return true
+        } catch {
+            log.error("Updating tap failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    deinit {
+        AudioHardwareDestroyAggregateDevice(aggregateID)
+        AudioHardwareDestroyProcessTap(tapID)
+    }
+}
+
+/// A source being captured: an app through a tap, or an input device.
+final class CaptureUnit {
+    struct Route {
+        let route: OpaquePointer
+        let sink: SinkUnit
+    }
+
+    let id: EndpointID
+    let source: OpaquePointer
+    let unit: IOUnit
+    let tap: ProcessTap?
+    let inputUID: String?
+    /// Device clocking the tap's aggregate, if one was needed.
+    let clockUID: String?
+    private(set) var sampleRate: Double
+    var routes: [String: Route] = [:]
+
+    /// Captures an app.
+    init?(id: EndpointID, name: String, processes: [AudioObjectID], muted: Bool, clockUID: String?) {
+        guard let tap = ProcessTap(name: name, processes: processes, muted: muted, clockUID: clockUID),
+              let unit = IOUnit(deviceID: tap.aggregateID)
+        else { return nil }
+        let rate = unit.sampleRate
+        guard rate > 0, let source = cp_source_create() else { return nil }
+        cp_io_set_input_channels(unit.io, 0, 1)
+        cp_io_set_source(unit.io, source)
+
+        self.id = id
+        self.source = source
+        self.tap = tap
+        self.unit = unit
+        self.clockUID = clockUID
+        inputUID = nil
+        sampleRate = rate
+    }
+
+    /// Captures an input device.
+    init?(id: EndpointID, inputUID: String) {
+        guard let deviceID = AudioObjectID.device(forUID: inputUID),
+              let unit = IOUnit(deviceID: deviceID)
+        else { return nil }
+        let channels = deviceID.channelCount(scope: kAudioObjectPropertyScopeInput)
+        let rate = unit.sampleRate
+        guard channels > 0, rate > 0, let source = cp_source_create() else { return nil }
+        cp_io_set_input_channels(unit.io, 0, channels > 1 ? 1 : 0)
+        cp_io_set_source(unit.io, source)
+
+        self.id = id
+        self.source = source
+        self.tap = nil
+        self.unit = unit
+        self.clockUID = nil
+        self.inputUID = inputUID
+        sampleRate = rate
+    }
+
+    func start() -> Bool { unit.start() }
+
+    var bufferFrames: UInt32 { unit.bufferFrames }
+
+    /// `false` when the underlying device changed and routes must be rebuilt.
+    var isCurrent: Bool {
+        if let inputUID, AudioObjectID.device(forUID: inputUID) != unit.deviceID { return false }
+        return unit.sampleRate == sampleRate
+    }
+
+    /// The device that clocked this tap was unplugged; it has to be rebuilt.
+    var lostClock: Bool {
+        clockUID.map { AudioObjectID.device(forUID: $0) == nil } ?? false
+    }
+
+    /// IO cycles delivered so far.
+    var cycles: UInt64 { cp_io_cycles(unit.io) }
+
+    func setChannelMode(_ mode: ChannelMode) {
+        let value: cp_channel_mode = switch mode {
+        case .stereo: CP_CHANNELS_STEREO
+        case .mono: CP_CHANNELS_MONO
+        case .left: CP_CHANNELS_LEFT
+        case .right: CP_CHANNELS_RIGHT
+        }
+        cp_source_set_channel_mode(source, value)
+    }
+
+    func connect(to sink: SinkUnit, gain: Float) {
+        if let existing = routes[sink.uid] {
+            if existing.sink === sink {
+                cp_route_set_gain(existing.route, gain)
+                return
+            }
+            disconnect(sink.uid)
+        }
+        // Cushion: one buffer of each side plus 5 ms for scheduling jitter.
+        let ratio = sampleRate / sink.sampleRate
+        let target = Double(bufferFrames) + Double(sink.bufferFrames) * ratio + sampleRate * 0.005
+        guard let route = cp_route_create(sampleRate, sink.sampleRate, UInt32(target)) else { return }
+        cp_route_set_gain(route, gain)
+        guard cp_sink_attach(sink.sink, route) == 0, cp_source_attach(source, route) == 0 else {
+            cp_sink_detach(sink.sink, route)
+            cp_route_destroy(route)
+            log.error("No free route slot for \(self.id.rawValue, privacy: .public)")
+            return
+        }
+        routes[sink.uid] = Route(route: route, sink: sink)
+    }
+
+    func disconnect(_ sinkUID: String) {
+        guard let entry = routes.removeValue(forKey: sinkUID) else { return }
+        cp_source_detach(source, entry.route)
+        cp_sink_detach(entry.sink.sink, entry.route)
+        // Both audio threads may still be inside a cycle that saw the route.
+        cp_io_wait_cycle(unit.io)
+        cp_io_wait_cycle(entry.sink.unit.io)
+        cp_route_destroy(entry.route)
+    }
+
+    func disconnectAll() {
+        for uid in Array(routes.keys) { disconnect(uid) }
+    }
+
+    /// Adopts the current sample rate after `isCurrent` turned false for an app.
+    func refreshSampleRate() {
+        disconnectAll()
+        sampleRate = unit.sampleRate
+    }
+
+    var peak: Float { cp_source_take_peak(source) }
+
+    deinit {
+        disconnectAll()
+        unit.stop()
+        cp_source_destroy(source)
+    }
+}

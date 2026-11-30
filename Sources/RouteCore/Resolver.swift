@@ -1,0 +1,137 @@
+import Foundation
+
+public struct RoutePlan: Equatable, Sendable {
+    public var deviceUID: String
+    /// Source volume x crosspoint gain x destination volume.
+    public var gain: Float
+}
+
+public struct SourcePlan: Equatable, Sendable {
+    public var id: EndpointID
+    public var kind: SourceKind
+    /// Device to record from. Only set for inputs.
+    public var captureDeviceUID: String?
+    /// `false` means the source is left alone: an app keeps playing straight
+    /// to the system default, an input is not opened.
+    public var managed: Bool
+    public var channelMode: ChannelMode
+    public var routes: [RoutePlan]
+}
+
+/// The concrete work for the audio backend, derived from what the user
+/// configured and what hardware is present right now.
+public struct RoutingPlan: Equatable, Sendable {
+    public var primaryOutputUID: String?
+    public var primaryInputUID: String?
+    public var sources: [SourcePlan] = []
+    /// Set when the system default should be moved to this device.
+    public var desiredDefaultOutputUID: String?
+    public var desiredDefaultInputUID: String?
+
+    public init() {}
+}
+
+public enum Resolver {
+    /// First entry of `priority` that is in `available`, then `fallback`,
+    /// then whatever is there.
+    static func pick(priority: [String], available: [String], fallback: String?) -> String? {
+        if let match = priority.first(where: available.contains) { return match }
+        if let fallback, available.contains(fallback) { return fallback }
+        return available.first
+    }
+
+    public static func primaryOutput(state: RoutingState, environment: Environment) -> String? {
+        pick(priority: state.outputPriority,
+             available: environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid),
+             fallback: environment.defaultOutputUID)
+    }
+
+    /// The best real microphone. Crosspoint's own virtual mics never count,
+    /// otherwise "Primary Mic" could end up recording our own mix.
+    public static func primaryInput(state: RoutingState, environment: Environment) -> String? {
+        pick(priority: state.inputPriority,
+             available: environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid),
+             fallback: environment.defaultInputUID)
+    }
+
+    public static func resolve(state: RoutingState, environment: Environment) -> RoutingPlan {
+        var plan = RoutingPlan()
+        plan.primaryOutputUID = primaryOutput(state: state, environment: environment)
+        plan.primaryInputUID = primaryInput(state: state, environment: environment)
+
+        let playable = Set(environment.outputs.map(\.uid)).union(environment.buses.map(\.feedUID))
+        let recordable = Set(environment.inputs.map(\.uid))
+        let feedForMicrophone = Dictionary(
+            environment.buses.map { ($0.microphoneUID, $0.feedUID) }, uniquingKeysWith: { first, _ in first })
+
+        func deviceRoutes(for source: EndpointID, kind: SourceKind, capture: String?) -> [RoutePlan] {
+            let settings = state.settings(for: source)
+            guard !settings.muted else { return [] }
+            var gains: [String: Double] = [:]
+            for (destination, routeGain) in state.routes(for: source, kind: kind) {
+                let uid = destination == .primaryOutput ? plan.primaryOutputUID : destination.deviceUID
+                guard let uid, playable.contains(uid) else { continue }
+                // Recording a virtual mic back into itself would howl.
+                if let capture, feedForMicrophone[capture] == uid { continue }
+                let target = state.settings(forDestination: destination)
+                let gain = target.muted ? 0 : settings.volume * routeGain * target.volume
+                // Primary and an explicit crosspoint can land on the same
+                // device; that is one connection, not double volume.
+                gains[uid] = max(gains[uid] ?? 0, gain)
+            }
+            return gains
+                .map { RoutePlan(deviceUID: $0.key, gain: Float($0.value)) }
+                .sorted { $0.deviceUID < $1.deviceUID }
+        }
+
+        for app in environment.apps {
+            let settings = state.settings(for: app.id)
+            let routes = deviceRoutes(for: app.id, kind: .app, capture: nil)
+            let untouched = !settings.muted && settings.channelMode == .stereo
+                && routes.count == 1
+                && routes[0].deviceUID == environment.defaultOutputUID
+                && routes[0].gain == 1
+            plan.sources.append(SourcePlan(
+                id: app.id, kind: .app, captureDeviceUID: nil, managed: !untouched,
+                channelMode: settings.channelMode, routes: untouched ? [] : routes))
+        }
+
+        var inputSources: [(EndpointID, String?)] = [(.primaryInput, plan.primaryInputUID)]
+        inputSources += environment.inputs.map { (.device($0.uid), $0.uid) }
+        for (id, capture) in inputSources {
+            guard let capture, recordable.contains(capture) else { continue }
+            let settings = state.settings(for: id)
+            let routes = deviceRoutes(for: id, kind: .input, capture: capture)
+            plan.sources.append(SourcePlan(
+                id: id, kind: .input, captureDeviceUID: capture, managed: !routes.isEmpty,
+                channelMode: settings.channelMode, routes: routes))
+        }
+
+        if state.enforceDefaultOutput, let uid = plan.primaryOutputUID, uid != environment.defaultOutputUID {
+            plan.desiredDefaultOutputUID = uid
+        }
+        if state.enforceDefaultInput {
+            // Unlike "Primary Mic", the system default may be a virtual mic:
+            // that is how apps left on "Default" pick up the mix.
+            let uid = pick(priority: state.inputPriority,
+                           available: environment.inputs.map(\.uid),
+                           fallback: environment.defaultInputUID)
+            if let uid, uid != environment.defaultInputUID {
+                plan.desiredDefaultInputUID = uid
+            }
+        }
+        return plan
+    }
+}
+
+/// The platform side of the router. A port to another system implements
+/// this; everything above it stays the same.
+public protocol RoutingBackend: AnyObject {
+    var environment: Environment { get }
+    /// Called on the main thread whenever devices or apps change.
+    var onEnvironmentChanged: (() -> Void)? { get set }
+    func apply(_ plan: RoutingPlan)
+    /// Current peak level (0...1) of a source, for the meters.
+    func level(of source: EndpointID) -> Float
+    func level(ofDevice uid: String) -> Float
+}

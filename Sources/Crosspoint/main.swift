@@ -1,0 +1,51 @@
+import AppKit
+import AudioPlatform
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var model: AppModel!
+    private var statusItem: StatusItemController!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model = AppModel()
+        statusItem = StatusItemController(model: model)
+        SystemIntegration.enableLaunchAtLoginOnFirstRun()
+        if CommandLine.arguments.contains("--show") {
+            statusItem.show()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Releases every tap, so no app is left muted.
+        model?.shutdown()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        statusItem?.show()
+        return false
+    }
+}
+
+let arguments = CommandLine.arguments
+if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count {
+    // Renders the panel with sample content to a PNG and exits.
+    MainActor.assumeIsolated {
+        Snapshot.render(to: URL(fileURLWithPath: arguments[index + 1]),
+                        settings: arguments.contains("--settings"),
+                        dark: !arguments.contains("--light"))
+    }
+    exit(0)
+}
+
+if arguments.contains("--diagnose") {
+    print(AudioEngine.diagnosticReport())
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = MainActor.assumeIsolated { AppDelegate() }
+app.delegate = delegate
+// A menu bar app: no Dock icon, no main menu.
+app.setActivationPolicy(.accessory)
+app.run()

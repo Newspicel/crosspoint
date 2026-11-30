@@ -1,0 +1,91 @@
+import AudioPlatform
+import SwiftUI
+
+enum PanelPage {
+    case matrix, settings
+}
+
+/// Everything inside the floating panel.
+struct PanelRootView: View {
+    @Bindable var model: AppModel
+    var close: () -> Void
+    var quit: () -> Void
+    /// Reports the size the content wants, so the panel can follow it.
+    var onSizeChange: (CGSize) -> Void = { _ in }
+
+    @State private var page: PanelPage = .matrix
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            switch page {
+            case .matrix:
+                VStack(alignment: .leading, spacing: 0) {
+                    if model.capturePermission == .notDetermined || model.capturePermission == .denied {
+                        PermissionNotice(model: model)
+                            .padding([.horizontal, .top], 10)
+                    }
+                    ScrollView(.vertical, showsIndicators: false) {
+                        MatrixView(model: model) { page = .settings }
+                    }
+                    .frame(maxHeight: 660)
+                }
+                .transition(.opacity)
+            case .settings:
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        ToolButton(symbol: "chevron.left", help: "Back to the matrix") { page = .matrix }
+                        Text("Settings").font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        Button("Quit Crosspoint", action: quit)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    SettingsView(model: model)
+                }
+                .transition(.opacity)
+            }
+        }
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange($0) }
+        .animation(.easeInOut(duration: 0.16), value: page)
+        .onExitCommand(perform: close)
+    }
+}
+
+private struct PermissionNotice: View {
+    var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Crosspoint can't hear your apps yet")
+                    .font(.system(size: 12, weight: .medium))
+                Text(model.capturePermission == .denied
+                     ? "Turn on System Audio Recording for Crosspoint in Privacy & Security."
+                     : "Allow audio capture to change app volume and routing.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            if model.capturePermission == .denied {
+                Button("Open Privacy Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .controlSize(.small)
+            } else {
+                Button("Allow audio capture") { model.requestCapturePermission() }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.hoverFill))
+    }
+}

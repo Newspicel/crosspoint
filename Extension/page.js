@@ -1,0 +1,391 @@
+// Crosspoint: per-tab volume, page side.
+//
+// Runs in the page's own JavaScript world (MAIN) at document_start in every
+// frame, before any page script. It scales everything the frame plays by one
+// number, the tab gain (0...1), without the page noticing:
+//
+//   * <audio>/<video>: the `volume` accessor of HTMLMediaElement is replaced.
+//     The page reads and writes its own "logical" volume, the element really
+//     plays at logical × tab gain.
+//   * Web Audio: connections to an AudioDestinationNode are redirected through
+//     one GainNode per AudioContext whose gain is the tab gain.
+//
+// The tab gain arrives from relay.js (the isolated-world script that can talk
+// to the extension) as a CustomEvent on `document`.
+(() => {
+  'use strict';
+
+  const MARK = '__crosspoint_786a961a2be057e38ca51e90';
+  const EVENT = 'crosspoint-gain-786a961a2be057e38ca51e90';
+  const READY_EVENT = EVENT + '-ready';
+
+  // Injected twice (extension reloaded while the page stayed open): the first
+  // copy keeps working, it listens for the same event.
+  if (window[MARK]) return;
+  try {
+    Object.defineProperty(window, MARK, { value: true });
+  } catch (error) {
+    return;
+  }
+
+  let tabGain = 1;
+
+  const hasWeakRefs = typeof WeakRef === 'function';
+  /** A set that does not keep its members alive. */
+  function makeWeakCollection() {
+    const refs = new Set();
+    const registry = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry((ref) => refs.delete(ref))
+      : null;
+    return {
+      add(object) {
+        const ref = hasWeakRefs ? new WeakRef(object) : { deref: () => object };
+        refs.add(ref);
+        if (registry) registry.register(object, ref);
+      },
+      forEach(callback) {
+        for (const ref of refs) {
+          const object = ref.deref();
+          if (object) callback(object);
+          else refs.delete(ref);
+        }
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------
+  // Media elements
+  // ---------------------------------------------------------------------
+
+  const MediaElement = window.HTMLMediaElement;
+  const mediaProto = MediaElement && MediaElement.prototype;
+  const volumeDescriptor = mediaProto && Object.getOwnPropertyDescriptor(mediaProto, 'volume');
+  const nativeGetVolume = volumeDescriptor && volumeDescriptor.get;
+  const nativeSetVolume = volumeDescriptor && volumeDescriptor.set;
+  const canPatchMedia = Boolean(nativeGetVolume && nativeSetVolume && volumeDescriptor.configurable);
+
+  /** element -> the volume the page believes it has set */
+  const logicalVolume = new WeakMap();
+  /** Elements whose sound goes into a Web Audio graph instead of straight out. */
+  const routedIntoGraph = new WeakSet();
+  const knownElements = makeWeakCollection();
+
+  // An element that feeds a MediaElementAudioSourceNode is already scaled by
+  // the context's gain node. Scaling its volume too would apply the gain twice.
+  function factorFor(element) {
+    return routedIntoGraph.has(element) ? 1 : tabGain;
+  }
+
+  function apply(element) {
+    const logical = logicalVolume.get(element);
+    if (logical === undefined) return;
+    const target = logical * factorFor(element);
+    try {
+      if (Math.abs(nativeGetVolume.call(element) - target) > 1e-9) {
+        nativeSetVolume.call(element, target);
+      }
+    } catch (error) {
+      // Not worth breaking the page for.
+    }
+  }
+
+  // The built-in controls change the real volume without going through the
+  // patched setter. Take such a change as the user's new logical volume.
+  function onVolumeChange(event) {
+    const element = event.currentTarget;
+    const logical = logicalVolume.get(element);
+    if (logical === undefined) return;
+    let real;
+    try {
+      real = nativeGetVolume.call(element);
+    } catch (error) {
+      return;
+    }
+    const factor = factorFor(element);
+    if (Math.abs(real - logical * factor) <= 1e-6) return;
+    logicalVolume.set(element, factor > 0 ? Math.min(1, real / factor) : real);
+    apply(element);
+  }
+
+  // `logical` is given when the page is setting a volume right now; otherwise
+  // the element's current volume is what the page last asked for.
+  function track(element, logical) {
+    if (!canPatchMedia || logicalVolume.has(element)) return;
+    let current;
+    try {
+      current = nativeGetVolume.call(element);
+    } catch (error) {
+      return; // Not a media element of this frame.
+    }
+    logicalVolume.set(element, logical === undefined ? current : logical);
+    knownElements.add(element);
+    element.addEventListener('volumechange', onVolumeChange);
+    if (logical === undefined) apply(element);
+  }
+
+  function sweep(root) {
+    try {
+      if (root instanceof MediaElement) track(root);
+      if (typeof root.querySelectorAll === 'function') {
+        // Not forEach(track): the index would arrive as the logical volume.
+        for (const element of root.querySelectorAll('audio,video')) track(element);
+      }
+    } catch (error) {
+      // Ignore nodes we cannot inspect.
+    }
+  }
+
+  function onPlay(event) {
+    if (event.target instanceof MediaElement) track(event.target);
+  }
+
+  if (canPatchMedia) {
+    const patched = Object.getOwnPropertyDescriptor({
+      get volume() {
+        const real = nativeGetVolume.call(this); // Throws for a wrong receiver, like the original.
+        track(this);
+        const logical = logicalVolume.get(this);
+        return logical === undefined ? real : logical;
+      },
+      set volume(value) {
+        const number = +value;
+        if (!(number >= 0 && number <= 1)) {
+          // Out of range or not a number: the original throws the right error.
+          nativeSetVolume.call(this, value);
+          return;
+        }
+        nativeGetVolume.call(this); // Throws for a wrong receiver before we keep anything.
+        track(this, number);
+        logicalVolume.set(this, number);
+        nativeSetVolume.call(this, number * factorFor(this));
+      },
+    }, 'volume');
+
+    Object.defineProperty(mediaProto, 'volume', {
+      configurable: true,
+      enumerable: volumeDescriptor.enumerable,
+      get: patched.get,
+      set: patched.set,
+    });
+
+    // Elements that never touch `volume` are found when they start playing…
+    const nativePlay = mediaProto.play;
+    if (typeof nativePlay === 'function') {
+      mediaProto.play = {
+        play() {
+          try {
+            if (this instanceof MediaElement) track(this);
+          } catch (error) {
+            // Fall through to the original.
+          }
+          return nativePlay.apply(this, arguments);
+        },
+      }.play;
+    }
+
+    // …or when they enter the document.
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1) sweep(node);
+        }
+      }
+    });
+    const observe = (root) => {
+      try {
+        observer.observe(root, { childList: true, subtree: true });
+        // Media events do not bubble, but they can be captured on the way down.
+        root.addEventListener('play', onPlay, true);
+      } catch (error) {
+        // Ignore.
+      }
+    };
+    observe(document);
+    sweep(document);
+
+    // Shadow trees are invisible to the observer on the document.
+    const nativeAttachShadow = window.Element && Element.prototype.attachShadow;
+    if (typeof nativeAttachShadow === 'function') {
+      Element.prototype.attachShadow = {
+        attachShadow() {
+          const root = nativeAttachShadow.apply(this, arguments);
+          observe(root);
+          return root;
+        },
+      }.attachShadow;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Web Audio
+  // ---------------------------------------------------------------------
+
+  const AudioNodeClass = window.AudioNode;
+  const DestinationClass = window.AudioDestinationNode;
+  const BaseContextClass = window.BaseAudioContext;
+  const OfflineContextClass = window.OfflineAudioContext;
+
+  /** context -> our GainNode in front of its destination */
+  const contextGains = new WeakMap();
+  const knownContexts = makeWeakCollection();
+
+  if (AudioNodeClass && DestinationClass && BaseContextClass) {
+    const nativeConnect = AudioNodeClass.prototype.connect;
+    const nativeDisconnect = AudioNodeClass.prototype.disconnect;
+    const nativeCreateGain = BaseContextClass.prototype.createGain;
+    const slice = Array.prototype.slice;
+
+    // Offline contexts render into a buffer nobody hears; leave their data alone.
+    const isSpeakerDestination = (node) => {
+      try {
+        return node instanceof DestinationClass
+          && !(OfflineContextClass && node.context instanceof OfflineContextClass);
+      } catch (error) {
+        return false;
+      }
+    };
+
+    // The gain node must mix its inputs exactly like the destination would,
+    // otherwise sources with different channel layouts change in level.
+    const mirrorChannels = (gain, destination) => {
+      try {
+        if (gain.channelCount !== destination.channelCount) gain.channelCount = destination.channelCount;
+        if (gain.channelCountMode !== 'explicit') gain.channelCountMode = 'explicit';
+        if (gain.channelInterpretation !== destination.channelInterpretation) {
+          gain.channelInterpretation = destination.channelInterpretation;
+        }
+      } catch (error) {
+        // Keep the defaults.
+      }
+    };
+
+    const gainFor = (context, create) => {
+      let gain = contextGains.get(context);
+      if (!gain && create) {
+        gain = nativeCreateGain.call(context);
+        gain.gain.value = tabGain;
+        nativeConnect.call(gain, context.destination);
+        contextGains.set(context, gain);
+        knownContexts.add(context);
+      }
+      if (gain) mirrorChannels(gain, context.destination);
+      return gain;
+    };
+
+    if (typeof nativeConnect === 'function' && typeof nativeCreateGain === 'function') {
+      AudioNodeClass.prototype.connect = {
+        connect(destination) {
+          if (isSpeakerDestination(destination)) {
+            let gain = null;
+            try {
+              gain = gainFor(destination.context, true);
+            } catch (error) {
+              gain = null;
+            }
+            if (gain && gain !== this) {
+              const args = slice.call(arguments);
+              args[0] = gain;
+              nativeConnect.apply(this, args);
+              return destination; // connect() returns the node it was given.
+            }
+          }
+          return nativeConnect.apply(this, arguments);
+        },
+      }.connect;
+    }
+
+    if (typeof nativeDisconnect === 'function') {
+      AudioNodeClass.prototype.disconnect = {
+        disconnect() {
+          const destination = arguments[0];
+          if (arguments.length > 0 && isSpeakerDestination(destination)) {
+            const gain = contextGains.get(destination.context);
+            if (gain && gain !== this) {
+              const args = slice.call(arguments);
+              args[0] = gain;
+              try {
+                return nativeDisconnect.apply(this, args);
+              } catch (error) {
+                // Connected directly before this script was there: fall through.
+              }
+            }
+          }
+          return nativeDisconnect.apply(this, arguments);
+        },
+      }.disconnect;
+    }
+
+    // Elements captured by a MediaElementAudioSourceNode play through the graph.
+    const markRouted = (element) => {
+      try {
+        if (canPatchMedia && element instanceof MediaElement) {
+          track(element);
+          routedIntoGraph.add(element);
+          apply(element);
+        }
+      } catch (error) {
+        // Ignore.
+      }
+    };
+
+    const ContextClass = window.AudioContext;
+    const nativeCreateSource = ContextClass && ContextClass.prototype.createMediaElementSource;
+    if (typeof nativeCreateSource === 'function') {
+      ContextClass.prototype.createMediaElementSource = {
+        createMediaElementSource(mediaElement) {
+          const node = nativeCreateSource.apply(this, arguments);
+          markRouted(mediaElement);
+          return node;
+        },
+      }.createMediaElementSource;
+    }
+
+    const SourceNodeClass = window.MediaElementAudioSourceNode;
+    if (typeof SourceNodeClass === 'function' && typeof Proxy === 'function') {
+      window.MediaElementAudioSourceNode = new Proxy(SourceNodeClass, {
+        construct(target, args, newTarget) {
+          const node = Reflect.construct(target, args, newTarget);
+          markRouted(args[1] && args[1].mediaElement);
+          return node;
+        },
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // The tab gain
+  // ---------------------------------------------------------------------
+
+  function setTabGain(value) {
+    const gain = Math.min(1, Math.max(0, value));
+    if (gain === tabGain) return;
+    tabGain = gain;
+
+    knownElements.forEach(apply);
+
+    knownContexts.forEach((context) => {
+      const node = contextGains.get(context);
+      if (!node) return;
+      try {
+        // A short glide instead of a step, so dragging a slider does not click.
+        const now = context.currentTime;
+        node.gain.cancelScheduledValues(now);
+        node.gain.setTargetAtTime(tabGain, now, 0.015);
+      } catch (error) {
+        try {
+          node.gain.value = tabGain;
+        } catch (ignored) {
+          // The context is gone.
+        }
+      }
+    });
+  }
+
+  document.addEventListener(EVENT, (event) => {
+    const value = Number(event.detail);
+    if (Number.isFinite(value)) setTabGain(value);
+  }, true);
+
+  // Tell relay.js we are listening, in case it got the gain before we existed.
+  document.dispatchEvent(new CustomEvent(READY_EVENT));
+})();
