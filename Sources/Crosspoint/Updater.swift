@@ -51,7 +51,8 @@ final class Updater {
                                   page: URL(string: "https://github.com/\(Self.repository)/releases")!, archive: nil)
     }
 
-    /// Checks a little after launch and then once a day, or stops doing so.
+    /// Checks a little after launch and then once a day (sooner after a
+    /// check that failed), or stops doing so.
     func setAutomatic(_ enabled: Bool) {
         schedule?.cancel()
         schedule = nil
@@ -59,8 +60,13 @@ final class Updater {
         schedule = Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             while !Task.isCancelled {
-                await self?.check()
-                try? await Task.sleep(for: .seconds(24 * 60 * 60))
+                guard let self else { return }
+                await self.check()
+                // A check that got no answer (no network yet after waking
+                // up, say) is tried again within the hour, not tomorrow.
+                var answered = true
+                if case .failed = self.phase { answered = false }
+                try? await Task.sleep(for: .seconds(answered ? 24 * 60 * 60 : 60 * 60))
             }
         }
     }
