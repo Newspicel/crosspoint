@@ -66,6 +66,12 @@ final class StatusItemController: NSObject {
         // keeps the bottom edge in place and lets the panel sink.
         hosting.sizingOptions = []
         hosting.safeAreaRegions = []
+        // Belt and braces for the rounded shape: AppKit-backed parts of the
+        // content (scroll views) are clipped by the layer as well.
+        hosting.wantsLayer = true
+        hosting.layer?.cornerRadius = Layout.corner
+        hosting.layer?.cornerCurve = .continuous
+        hosting.layer?.masksToBounds = true
 
         // Liquid glass behind the content. A little of the window colour is
         // mixed in so text stays readable over a busy desktop in both modes.
@@ -234,6 +240,8 @@ final class StatusItemController: NSObject {
                            width: size.width.rounded(), height: size.height.rounded())
         if frame != panel.frame {
             panel.setFrame(frame, display: true)
+            // The shadow follows the window's shape; recompute it for the new size.
+            panel.invalidateShadow()
         }
     }
 }

@@ -40,6 +40,8 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         })
         hosting.sizingOptions = []
         hosting.safeAreaRegions = []
+        hosting.wantsLayer = true
+        hosting.layer?.masksToBounds = true
 
         let glass = NSGlassEffectView()
         glass.tintColor = NSColor(name: nil) { appearance in

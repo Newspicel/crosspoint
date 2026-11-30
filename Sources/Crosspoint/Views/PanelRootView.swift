@@ -69,6 +69,9 @@ struct PanelRootView: View {
         // Pinned to the top while the panel catches up with a new size, so
         // nothing slides when a page is taller or shorter than the last.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The glass behind is rounded; without this, scrolling content shows
+        // through as square corners at the bottom of the panel.
+        .clipShape(RoundedRectangle(cornerRadius: Layout.corner, style: .continuous))
         .ignoresSafeArea()
         // No keyboard-focus highlight on the first button when the panel opens.
         .focusEffectDisabled()
