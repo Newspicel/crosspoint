@@ -114,6 +114,50 @@ enum Snapshot {
         return (reported, reference.fittingSize)
     }
 
+    /// The same switch between pages as `measureSwitch`, but with clicks on
+    /// the gear and the back button while the app's own event loop runs,
+    /// which is how it happens in use. A fault that left the panel's
+    /// content at the wrong size only ever showed up this way. Never
+    /// returns: it prints its findings and ends the process.
+    static func measureLive() -> Never {
+        let model = sampleModel()
+        let controller = StatusItemController(model: model, openSetup: {})
+        var lines: [String] = []
+        var faults = 0
+        func look(_ expected: PanelPage) {
+            let geometry = controller.panelGeometry
+            let page = controller.navigation.page
+            let agree = geometry.window == geometry.content
+            if page != expected || !agree { faults += 1 }
+            lines.append("\(page == expected ? "\(page)" : "STILL \(page)"): window "
+                + "\(Int(geometry.window.width))x\(Int(geometry.window.height)), content "
+                + (agree ? "the same" : "\(Int(geometry.content.width))x\(Int(geometry.content.height)), NOT THE SAME"))
+        }
+        // The gear sits second in the corner's row of tools, the back
+        // button first in the settings header.
+        let gear = (x: CGFloat(51), y: CGFloat(21)), back = (x: CGFloat(23), y: CGFloat(21))
+        let steps: [(after: Double, run: @MainActor () -> Void)] = [
+            (1.0, { controller.show() }),
+            (2.5, { look(.matrix); controller.clickInPanel(x: gear.x, y: gear.y) }),
+            (3.5, { look(.settings); controller.clickInPanel(x: back.x, y: back.y) }),
+            (4.5, { look(.matrix); controller.clickInPanel(x: gear.x, y: gear.y) }),
+            (5.5, {
+                look(.settings)
+                let refused = controller.panelGeometry.refused
+                lines.append(refused == 0
+                    ? "the content was never asked to take another size than the window's"
+                    : "THE CONTENT WAS ASKED \(refused) TIMES TO TAKE ANOTHER SIZE THAN THE WINDOW'S")
+                print(lines.joined(separator: "\n"))
+                exit(faults == 0 && refused == 0 ? 0 : 1)
+            }),
+        ]
+        for step in steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + step.after) { MainActor.assumeIsolated { step.run() } }
+        }
+        NSApp.run()
+        exit(1)
+    }
+
     /// Switches the real panel between its pages and looks, at the end of
     /// every pass of the run loop (which is when the screen is updated),
     /// whether the glass has the size of the page it shows. A pass where it

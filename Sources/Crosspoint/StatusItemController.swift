@@ -38,6 +38,9 @@ final class PanelContainerView: NSView {
     private static let shadowDrop: CGFloat = 5
 
     let glass = NSGlassEffectView()
+    /// How often a size other than the window's was asked for and refused.
+    /// Zero in a healthy run; `--measure-live` checks that.
+    private(set) var refusedSizes = 0
     /// A click in the shadow margin counts as a click outside the panel.
     var onOutsideClick: (() -> Void)?
 
@@ -68,15 +71,17 @@ final class PanelContainerView: NSView {
     // layout pass by itself, so the glass is placed on every size change.
     //
     // This view is the window's content and always has the window's size.
-    // A page switch has been seen to leave it with the change in size
-    // applied a second time (narrower and taller than the window again by
-    // the difference between the two pages), with the glass and everything
-    // in it laid out for that. Whatever asks for another size is overruled.
+    // Before it was pinned to the window's edges (see where the panel gets
+    // its content), a page switch left it with the change in size applied
+    // a second time, with the glass and everything in it laid out for
+    // that. Should anything ask for another size again, it is overruled
+    // here and noted in the log.
     override func setFrameSize(_ newSize: NSSize) {
         var size = newSize
         if let wanted = sizeOfWindow, wanted != newSize {
             panelLog.error("Panel content was given \(newSize.width, privacy: .public)x\(newSize.height, privacy: .public), window is \(wanted.width, privacy: .public)x\(wanted.height, privacy: .public)")
             size = wanted
+            refusedSizes += 1
         }
         super.setFrameSize(size)
         arrange()
@@ -225,6 +230,23 @@ final class StatusItemController: NSObject {
             self.close()
         }
         panel.contentView = container
+        // The content is pinned to the window's edges instead of following
+        // it by autoresizing. The panel is resized while its content is
+        // being laid out (the size report arrives in that pass, and waiting
+        // for the next one shows a frame at the old size). Autoresizing
+        // remembers the content's size as an offset from the window's, and
+        // an offset taken in the middle of that resize is the change in
+        // size itself, so the next layout applied the change a second time.
+        // Edges have no offset to get wrong.
+        if let frameView = container.superview {
+            container.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                container.leadingAnchor.constraint(equalTo: frameView.leadingAnchor),
+                container.trailingAnchor.constraint(equalTo: frameView.trailingAnchor),
+                container.topAnchor.constraint(equalTo: frameView.topAnchor),
+                container.bottomAnchor.constraint(equalTo: frameView.bottomAnchor),
+            ])
+        }
         panel.delegate = self
         // Measure the content once now, so the first open already knows its size.
         hosting.layoutSubtreeIfNeeded()
@@ -281,6 +303,28 @@ final class StatusItemController: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.highlightIsOurs else { return }
             self.statusItem.button?.highlight(true)
+        }
+    }
+
+    /// For the measurement: the panel's window and content sizes, and how
+    /// often the content was asked to take a size other than the window's.
+    var panelGeometry: (window: CGSize, content: CGSize, refused: Int) {
+        let container = panel.contentView as? PanelContainerView
+        return (panel.frame.size, container?.frame.size ?? .zero, container?.refusedSizes ?? 0)
+    }
+
+    /// For the measurement: a click inside the panel, at a point measured
+    /// from the top left of the glass, queued like one from the mouse.
+    func clickInPanel(x: CGFloat, y: CGFloat) {
+        let margin = PanelContainerView.margin
+        let point = NSPoint(x: margin + x, y: panel.frame.height - margin - y)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                                              clickCount: 1, pressure: 1) {
+                NSApp.postEvent(event, atStart: false)
+            }
         }
     }
 

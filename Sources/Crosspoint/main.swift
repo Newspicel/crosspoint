@@ -78,6 +78,14 @@ if arguments.contains("--measure") {
     exit(0)
 }
 
+if arguments.contains("--measure-live") {
+    // Clicks through the panel's pages while the app's own event loop runs
+    // and reports whether the panel's content kept the window's size.
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    MainActor.assumeIsolated { Snapshot.measureLive() }
+}
+
 if arguments.contains("--measure-switch") {
     // Opens the panel with sample content, switches pages and reports
     // every screen update where the panel had the wrong size.

@@ -43,11 +43,9 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         hosting.wantsLayer = true
         hosting.layer?.masksToBounds = true
 
+        // The system's own glass with nothing mixed in, like the panel.
         let glass = NSGlassEffectView()
-        glass.tintColor = NSColor(name: nil) { appearance in
-            let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return dark ? NSColor(white: 0.08, alpha: 0.55) : NSColor(white: 1, alpha: 0.6)
-        }
+        glass.style = .regular
         glass.contentView = hosting
 
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: SetupView.size),

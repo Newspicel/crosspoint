@@ -129,7 +129,9 @@ themselves:
 `plan.md` describes the design. `Crosspoint --diagnose` prints what Core
 Audio reports, `Crosspoint --status` asks the running app what it is
 recording right now, and `Crosspoint --snapshot out.png` renders the panel
-with sample content.
+with sample content. `Crosspoint --measure-switch` and
+`Crosspoint --measure-live` open the real panel with sample content and
+check that it has the right size after every page switch.
 
 ## License
 
