@@ -153,13 +153,10 @@ final class StatusItemController: NSObject {
     private var outsideClickMonitor: Any?
     /// When the panel last opened.
     private var openedAt = Date.distantPast
-    /// How long after a click on the icon another one counts as the second
-    /// half of a double click and does nothing, so that a double click is
-    /// one request to open or close and not one of each.
+    /// A click on the icon this soon after the panel opened is the second
+    /// half of a double click and does nothing, so that a double click
+    /// opens the panel instead of opening and closing it.
     private static let doubleClick: TimeInterval = 0.3
-    /// Runs from a click on the icon that closed the panel until the menu
-    /// bar is told that the session is over. See where it is started.
-    private var lingering: Task<Void, Never>?
     private var showAttempts = 0
     private var contentSize: CGSize = .zero
     private var layoutScheduled = false
@@ -311,8 +308,6 @@ final class StatusItemController: NSObject {
     /// the setup guide): the menu bar is told that its session is over, so
     /// the icon stops looking selected.
     func close() {
-        lingering?.cancel()
-        lingering = nil
         statusItem.expandedInterfaceSession?.cancel()
         hide()
     }
@@ -334,8 +329,6 @@ final class StatusItemController: NSObject {
         hiding = nil
         guard !panel.isVisible || interrupted else { return }
         openedAt = Date()
-        lingering?.cancel()
-        lingering = nil
         model.panelVisibilityChanged(true)
         anchor = currentAnchor()
         layoutPanel()
@@ -378,23 +371,15 @@ final class StatusItemController: NSObject {
             // menu bar begins one for this click, and that closes the panel.
             return
         }
-        if lingering != nil || Date().timeIntervalSince(openedAt) < Self.doubleClick {
-            panelLog.notice("Icon: second click of a double click, nothing changes")
+        if Date().timeIntervalSince(openedAt) < Self.doubleClick {
+            panelLog.notice("Icon: second click of a double click, panel stays open")
             return
         }
+        // The session ends with the click, so the icon stops looking
+        // selected in the same moment the panel starts to go. A click after
+        // this one begins a new session and opens the panel again.
         panelLog.notice("Icon: click on the icon during its session, panel closes")
-        hide()
-        // The session is kept for a moment longer. Ended at once, a second
-        // click right behind this one would begin a new session: the icon
-        // would light up again and the panel would have to open or be
-        // refused, and either shows as a flicker. While the session runs
-        // the menu bar starts nothing, so that click simply does nothing.
-        lingering = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.doubleClick))
-            guard let self, !Task.isCancelled else { return }
-            self.lingering = nil
-            self.statusItem.expandedInterfaceSession?.cancel()
-        }
+        close()
     }
 
     /// Takes the panel off the screen. `close()` is what to call for a
@@ -503,8 +488,6 @@ extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate
 
     func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
         panelLog.notice("Icon: the session ended, panel \(self.isVisible ? "closes" : "already closed", privacy: .public)")
-        lingering?.cancel()
-        lingering = nil
         hide(animated: animated)
     }
 }

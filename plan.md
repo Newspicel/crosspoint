@@ -113,8 +113,9 @@ direction when you connect something.
   when to open and close the panel and keeps the icon selected in between.
   The icon's button has no action of its own, as the session takes its
   place. What the menu bar leaves to the app is a click on the icon while
-  the session runs: that closes the panel, and a second click within 0.3 s
-  of opening or closing is the other half of a double click and ignored.
+  the session runs: that ends the session and closes the panel at once. A
+  click within 0.3 s of the panel opening is the other half of a double
+  click and ignored.
   Closes on a click outside, can be pinned. Follows light and dark mode.
 - Only system label colours plus the user's accent colour. App icons are
   the only colourful things; orange and red appear only at the top of a
