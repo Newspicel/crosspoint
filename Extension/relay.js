@@ -28,7 +28,7 @@
   const reportsPlayer = window === window.top && /(^|\.)youtube\.com$/.test(location.hostname);
 
   function publish() {
-    if (gain === null) return;
+    if (orphaned || gain === null) return;
     // A number survives the trip between the two JavaScript worlds as is.
     document.dispatchEvent(new CustomEvent(EVENT, { detail: gain }));
   }
@@ -42,7 +42,10 @@
   /**
    * The extension was reloaded or removed: this copy can no longer reach it,
    * and a new copy has taken over or will. Stop listening, so the old gain
-   * is not handed out again and nothing is tried on every event.
+   * is not handed out again and nothing is tried on every event. The
+   * handlers check `orphaned` as well, so this holds even where taking a
+   * listener off does not (some event targets ignore the capture flag when
+   * it is given as a plain `true`).
    */
   function retire() {
     if (orphaned) return;
@@ -81,6 +84,7 @@
 
   // The page's own player reports its volume; pass it on to the extension.
   function passOnReport(event) {
+    if (orphaned) return;
     let report;
     try {
       report = JSON.parse(event.detail);

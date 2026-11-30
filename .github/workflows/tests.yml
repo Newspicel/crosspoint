@@ -26,6 +26,7 @@ jobs:
         run: |
           sw_vers
           swift --version
+          node --version
 
       # The Swift packages, the browser extension, and the driver's load test. Nothing is
       # installed and no audio device is needed.
