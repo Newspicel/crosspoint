@@ -114,8 +114,67 @@ enum Snapshot {
         return (reported, reference.fittingSize)
     }
 
+    /// Switches the real panel between its pages and looks, at the end of
+    /// every pass of the run loop (which is when the screen is updated),
+    /// whether the glass has the size of the page it shows. A pass where it
+    /// does not is a frame the user sees as a flicker.
+    static func measureSwitch() -> String {
+        let model = sampleModel()
+        func needed(_ page: PanelPage) -> CGSize {
+            let navigation = PanelNavigation()
+            navigation.page = page
+            let size = NSHostingView(rootView: PanelRootView(model: model, close: {}, quit: {},
+                                                             navigation: navigation)).fittingSize
+            return CGSize(width: size.width.rounded(), height: size.height.rounded())
+        }
+        let sizes: [PanelPage: CGSize] = [.matrix: needed(.matrix), .settings: needed(.settings)]
+        let controller = StatusItemController(model: model, openSetup: {})
+        controller.show()
+        RunLoop.main.run(until: Date().addingTimeInterval(3))
+
+        var wrongFrames = 0
+        var resizes = 0
+        var last = controller.glassSize
+        var log: [String] = []
+        var switchedAt: CFAbsoluteTime?
+        var drawTimes: [PanelPage: [String]] = [:]
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, .max) { _, _ in
+            MainActor.assumeIsolated {
+                let page = controller.navigation.page
+                if let started = switchedAt {
+                    drawTimes[page, default: []].append("\(Int(((CFAbsoluteTimeGetCurrent() - started) * 1000).rounded())) ms")
+                    switchedAt = nil
+                }
+                let glass = controller.glassSize
+                let want = sizes[page]!
+                if glass != last {
+                    resizes += 1
+                    last = glass
+                }
+                if abs(glass.width - want.width) > 1 || abs(glass.height - want.height) > 1 {
+                    wrongFrames += 1
+                    log.append("  \(page): glass \(Int(glass.width))x\(Int(glass.height)), "
+                        + "page needs \(Int(want.width))x\(Int(want.height))")
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        let switches = 6
+        for index in 0..<switches {
+            switchedAt = CFAbsoluteTimeGetCurrent()
+            controller.navigation.page = index % 2 == 0 ? .settings : .matrix
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        }
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        controller.hide()
+        return (["\(switches) switches, \(resizes) panel resizes, \(wrongFrames) screen updates with the wrong panel size",
+                 "time to draw settings: " + (drawTimes[.settings] ?? []).joined(separator: ", "),
+                 "time to draw the matrix: " + (drawTimes[.matrix] ?? []).joined(separator: ", ")]
+            + log.prefix(12)).joined(separator: "\n")
+    }
+
     static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,
-                       columnControls: Bool = false, notice: Bool = false, dark: Bool) {
+                       columnControls: Bool = false, notice: Bool = false, lampTest: Bool = false, dark: Bool) {
         let model = sampleModel(notice: notice)
         let content = Group {
             if columnControls, let column = model.columns.first(where: \.isSystemDefault) {
@@ -152,6 +211,11 @@ enum Snapshot {
         // Give SwiftUI a few turns of the run loop to finish its first layout
         // and the wires' draw-in.
         RunLoop.main.run(until: Date().addingTimeInterval(1.6))
+        if lampTest {
+            // Caught in the middle of its sweep.
+            model.runLampTest()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.42))
+        }
 
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
         bitmap.size = hosting.bounds.size

@@ -217,9 +217,16 @@ struct CrosspointCell: View {
     var dormant: Bool
     var toggle: () -> Void
     var setGain: (Double) -> Void
+    /// A change lights this crosspoint once, after `lampDelay` seconds.
+    var lamp = 0
+    var lampDelay: Double = 0
 
     @State private var hovering = false
     @State private var pressed = false
+
+    private enum LampPhase {
+        case off, lit, held
+    }
 
     private var isOn: Bool { gain != nil }
 
@@ -240,6 +247,25 @@ struct CrosspointCell: View {
             }
             .scaleEffect(pressed ? 0.8 : (hovering && isOn ? 1.12 : 1))
             .frame(width: Layout.cell, height: Layout.rowHeight)
+            .overlay {
+                // The lamp of the lamp test. A little larger than a pin, so a
+                // connected crosspoint visibly lights up too.
+                Circle()
+                    .fill(.tint)
+                    .frame(width: Layout.pin + 5, height: Layout.pin + 5)
+                    .phaseAnimator([LampPhase.off, .lit, .held], trigger: lamp) { lamp, phase in
+                        lamp.opacity(phase == .off ? 0 : 1)
+                            .scaleEffect(phase == .off ? 0.3 : 1)
+                    } animation: { phase in
+                        switch phase {
+                        case .lit: .easeOut(duration: 0.14).delay(lampDelay)
+                        case .held: .linear(duration: 0.22)
+                        case .off: .easeIn(duration: 0.5)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(PressReporting(pressed: $pressed))

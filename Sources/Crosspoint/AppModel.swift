@@ -71,6 +71,11 @@ final class AppModel {
     private(set) var capturePermission: PermissionStatus = .unknown
     private(set) var microphonePermission: PermissionStatus = .unknown
     var isPinned = false
+    /// Goes up by one for every lamp test; the matrix lights every
+    /// crosspoint when it changes.
+    private(set) var lampTest = 0
+    /// What the corner says while a lamp test runs.
+    private(set) var lampTestNote: String?
     @ObservationIgnored private var panelVisible = false
     /// Headphone state shown in snapshots, where there is no Bluetooth.
     @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
@@ -140,6 +145,21 @@ final class AppModel {
         }
         updateBatteryPolling()
         updateMetering()
+    }
+
+    /// The self-test of a hardware routing matrix: every crosspoint lights
+    /// up once, so a dead lamp would show. Here they cannot fail. Started by
+    /// clicking the system output's icon ten times.
+    func runLampTest() {
+        let crosspoints = (inputRows.count + appRows.count) * columns.count
+        lampTest += 1
+        let run = lampTest
+        lampTestNote = "Lamp test · \(crosspoints) of \(crosspoints)"
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.lampTest == run else { return }
+            self.lampTestNote = nil
+        }
     }
 
     /// Battery of a device, for showing next to its name.

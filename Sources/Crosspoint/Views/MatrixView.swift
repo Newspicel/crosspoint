@@ -57,6 +57,17 @@ struct MatrixView: View {
         return items
     }
 
+    /// Where each row and column sits in the pin field, counted from the
+    /// top left. The lamp test lights the crosspoints in this order.
+    private func sweepOrder(items: [MatrixItem],
+                            columns: [DestinationColumn]) -> (rows: [String: Int], columns: [String: Int]) {
+        var rows: [String: Int] = [:]
+        for case .source(let row) in items { rows[row.id.rawValue] = rows.count }
+        var order: [String: Int] = [:]
+        for column in columns { order[column.id.rawValue] = order.count }
+        return (rows, order)
+    }
+
     private func wires(items: [MatrixItem], columns: [DestinationColumn]) -> [Wire] {
         var wires: [Wire] = []
         var y: CGFloat = 0
@@ -112,6 +123,7 @@ struct MatrixView: View {
         let columns = model.columns
         let wires = wires(items: items, columns: columns)
         let header = Self.headerMetrics(columns)
+        let sweep = sweepOrder(items: items, columns: columns)
 
         HStack(alignment: .top, spacing: 0) {
             // Sources.
@@ -179,7 +191,11 @@ struct MatrixView: View {
                                 if case .source(let row) = item {
                                     HStack(spacing: 0) {
                                         ForEach(columns) { column in
-                                            cell(row: row, column: column)
+                                            // The lamp test sweeps from the
+                                            // top left to the bottom right.
+                                            cell(row: row, column: column,
+                                                 lampDelay: Double((sweep.rows[row.id.rawValue] ?? 0)
+                                                     + (sweep.columns[column.id.rawValue] ?? 0)) * 0.055)
                                         }
                                     }
                                 } else {
@@ -200,12 +216,13 @@ struct MatrixView: View {
         .animation(.gentle, value: header.height)
     }
 
-    private func cell(row: SourceRow, column: DestinationColumn) -> some View {
+    private func cell(row: SourceRow, column: DestinationColumn, lampDelay: Double) -> some View {
         CrosspointCell(
             gain: model.routeGain(from: row, to: column),
             dormant: !row.isOnline || !column.isOnline,
             toggle: { model.toggleRoute(from: row, to: column) },
-            setGain: { model.setRouteGain($0, from: row, to: column) }
+            setGain: { model.setRouteGain($0, from: row, to: column) },
+            lamp: model.lampTest, lampDelay: lampDelay
         )
         .onHover { inside in
             if inside {
@@ -265,6 +282,9 @@ private struct Corner: View {
     @Bindable var model: AppModel
     var openSettings: () -> Void
 
+    @State private var taps = 0
+    @State private var lastTap = Date.distantPast
+
     var body: some View {
         let output = model.systemOutput
 
@@ -290,17 +310,32 @@ private struct Corner: View {
                     Image(systemName: output.map { AppModel.symbol(for: $0, input: false) } ?? "speaker.slash")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
+                        .symbolEffect(.bounce, value: taps)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        // Ten quick clicks run the lamp test.
+                        .onTapGesture {
+                            let now = Date()
+                            taps = now.timeIntervalSince(lastTap) < 1.2 ? taps + 1 : 1
+                            lastTap = now
+                            if taps >= 10 {
+                                taps = 0
+                                model.runLampTest()
+                            }
+                        }
                     VStack(alignment: .leading, spacing: 0) {
                         Text(output?.name ?? "No output")
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
                             .contentTransition(.opacity)
                         HStack(spacing: 6) {
-                            Text(output == nil ? "Connect or switch on an output" : "System output")
+                            Text(model.lampTestNote
+                                ?? (output == nil ? "Connect or switch on an output" : "System output"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .contentTransition(.opacity)
+                                .animation(.gentle, value: model.lampTestNote)
                             Spacer(minLength: 4)
                             if let output, let battery = model.battery(of: output) {
                                 BatteryLine(status: battery)

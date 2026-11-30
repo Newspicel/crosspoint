@@ -121,6 +121,13 @@ final class StatusItemController: NSObject {
     private var anchor: (x: CGFloat, top: CGFloat, bounds: NSRect)?
 
     private let openSetup: () -> Void
+    let navigation = PanelNavigation()
+
+    /// Size of the glass right now, for the switch measurement.
+    var glassSize: CGSize {
+        CGSize(width: panel.frame.width - 2 * PanelContainerView.margin,
+               height: panel.frame.height - 2 * PanelContainerView.margin)
+    }
 
     init(model: AppModel, openSetup: @escaping () -> Void) {
         self.model = model
@@ -143,7 +150,8 @@ final class StatusItemController: NSObject {
                 self?.hide()
                 self?.openSetup()
             },
-            onSizeChange: { [weak self] size in self?.contentSizeChanged(size) }))
+            onSizeChange: { [weak self] size in self?.contentSizeChanged(size) },
+            navigation: navigation))
         // The panel is sized by `layoutPanel` alone. Left to its defaults the
         // hosting view also resizes the window through Auto Layout, which
         // keeps the bottom edge in place and lets the panel sink.
@@ -279,9 +287,13 @@ final class StatusItemController: NSObject {
         })
     }
 
+    /// The content reports a new size in the same pass in which it draws at
+    /// that size, so the panel is resized right here. One pass later the
+    /// screen would already have shown the new page in the old page's panel,
+    /// which reads as a flicker when switching to settings and back.
     private func contentSizeChanged(_ size: CGSize) {
         contentSize = size
-        scheduleLayout()
+        if panel.isVisible { layoutPanel() }
     }
 
     /// Several size changes can arrive in one pass (a page switch reports

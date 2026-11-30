@@ -55,6 +55,7 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
                         settings: arguments.contains("--settings"), setupStep: step,
                         columnControls: arguments.contains("--column-controls"),
                         notice: arguments.contains("--notice"),
+                        lampTest: arguments.contains("--lamp-test"),
                         dark: !arguments.contains("--light"))
     }
     exit(0)
@@ -70,6 +71,15 @@ if arguments.contains("--measure") {
                   "needed \(Int(result.needed.width))x\(Int(result.needed.height))")
         }
     }
+    exit(0)
+}
+
+if arguments.contains("--measure-switch") {
+    // Opens the panel with sample content, switches pages and reports
+    // every screen update where the panel had the wrong size.
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.accessory)
+    print(MainActor.assumeIsolated { Snapshot.measureSwitch() })
     exit(0)
 }
 

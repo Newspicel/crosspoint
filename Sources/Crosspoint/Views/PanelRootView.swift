@@ -6,6 +6,13 @@ enum PanelPage {
     case matrix, settings
 }
 
+/// Which page the panel shows. Lives outside the view so the panel's window
+/// can know about a switch as it happens.
+@MainActor @Observable
+final class PanelNavigation {
+    var page: PanelPage = .matrix
+}
+
 /// Everything inside the floating panel.
 struct PanelRootView: View {
     @Bindable var model: AppModel
@@ -15,11 +22,11 @@ struct PanelRootView: View {
     /// Reports the size the content wants, so the panel can follow it.
     var onSizeChange: (CGSize) -> Void = { _ in }
 
-    @State private var page: PanelPage = .matrix
+    var navigation = PanelNavigation()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch page {
+            switch navigation.page {
             case .matrix:
                 // Notices sit under the matrix. Above it they would push the
                 // header down and leave a gap between themselves and the
@@ -27,7 +34,7 @@ struct PanelRootView: View {
                 let width = MatrixView.width(for: model.columns)
                 VStack(alignment: .leading, spacing: 0) {
                     ScrollView(.vertical, showsIndicators: false) {
-                        MatrixView(model: model, openSettings: { page = .settings }, openSetup: openSetup)
+                        MatrixView(model: model, openSettings: { navigation.page = .settings }, openSetup: openSetup)
                     }
                     .frame(maxHeight: 660)
 
@@ -52,7 +59,7 @@ struct PanelRootView: View {
             case .settings:
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
-                        ToolButton(symbol: "chevron.left", help: "Back to the matrix") { page = .matrix }
+                        ToolButton(symbol: "chevron.left", help: "Back to the matrix") { navigation.page = .matrix }
                         Text("Settings").font(.system(size: 13, weight: .semibold))
                         Spacer()
                         Button("Quit Crosspoint", action: quit)
