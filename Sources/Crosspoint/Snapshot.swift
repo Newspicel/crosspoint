@@ -8,7 +8,9 @@ import SwiftUI
 /// without touching the screen. Used for the README and for checking layout.
 @MainActor
 enum Snapshot {
-    static func sampleModel() -> AppModel {
+    /// `silentMicrophone` shows the state where a virtual mic is the system
+    /// input and nothing is pinned to it.
+    static func sampleModel(silentMicrophone: Bool = false) -> AppModel {
         var environment = RouteCore.Environment()
         environment.outputs = [
             DeviceInfo(uid: "speakers", name: "MacBook Pro Speakers", kind: .builtIn, outputChannels: 2, volume: 0.5),
@@ -40,9 +42,14 @@ enum Snapshot {
         state.inputPriority = ["scarlett", "mic", "CrosspointMic:0", "phone"]
         state.setEnabled(false, uid: "display", input: false)
         state.setEnabled(false, uid: "phone", input: true)
-        state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
-        state.toggleRoute(from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
-        state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
+        if silentMicrophone {
+            environment.defaultInputUID = "CrosspointMic:0"
+            state.enforceDefaultInput = true
+        } else {
+            state.toggleRoute(from: .primaryInput, kind: .input, to: .device("CrosspointFeed:0"))
+            state.toggleRoute(from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
+            state.setRouteGain(0.5, from: .app("minecraft"), kind: .app, to: .device("CrosspointFeed:0"))
+        }
         state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("scarlett"))
         state.toggleRoute(from: .app("com.spotify.client"), kind: .app, to: .device("usb-dac"))
         state.updateDestination(.device("usb-dac")) { $0.lastKnownName = "USB DAC" }
@@ -77,8 +84,8 @@ enum Snapshot {
     }
 
     static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,
-                       columnControls: Bool = false, dark: Bool) {
-        let model = sampleModel()
+                       columnControls: Bool = false, silentMicrophone: Bool = false, dark: Bool) {
+        let model = sampleModel(silentMicrophone: silentMicrophone)
         let content = Group {
             if columnControls, let column = model.columns.first(where: \.isSystemDefault) {
                 DestinationControls(model: model, column: column)

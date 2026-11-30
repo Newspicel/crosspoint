@@ -285,6 +285,12 @@ private struct PriorityRow: View {
                 .lineLimit(1)
                 .strikethrough(!enabled, color: .secondary)
                 .foregroundStyle(enabled ? .primary : .secondary)
+            if device.isCrosspointBus {
+                Text("virtual, carries what you pin to it")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
             if !available {
                 Text("not connected")
                     .font(.system(size: 10.5))

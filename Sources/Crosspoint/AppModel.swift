@@ -360,16 +360,46 @@ final class AppModel {
 
     func setVirtualMicIsSystemInput(_ enabled: Bool) {
         let uid = CrosspointDriver.microphoneUID(0)
+        let feed = EndpointID.device(CrosspointDriver.feedUID(0))
+        let alreadyFed = isFed(CrosspointDriver.feedUID(0))
         mutate { state in
             state.inputPriority.removeAll { $0 == uid }
             if enabled {
                 state.inputPriority.insert(uid, at: 0)
                 state.enforceDefaultInput = true
                 state.setEnabled(true, uid: uid, input: true)
+                // An empty virtual mic as the system input would make every
+                // app record silence, so start it off with your microphone.
+                if !alreadyFed, !state.isRouted(.primaryInput, kind: .input, to: feed) {
+                    state.toggleRoute(from: .primaryInput, kind: .input, to: feed)
+                }
             } else {
                 state.inputPriority.append(uid)
             }
         }
+        if enabled { ensurePermission(for: .input) }
+    }
+
+    /// Whether anything at all is pinned into this virtual mic.
+    private func isFed(_ feedUID: String) -> Bool {
+        state.sources.values.contains { ($0.routes ?? [:])[.device(feedUID)] != nil }
+    }
+
+    /// The virtual mic macOS uses as its input while nothing is pinned into
+    /// it. Every app on the default microphone records silence then.
+    var silentSystemMicrophone: VirtualBus? {
+        environment.buses.first { $0.microphoneUID == environment.defaultInputUID && !isFed($0.feedUID) }
+    }
+
+    /// Pins the system microphone into a virtual mic.
+    func sendMicrophone(to bus: VirtualBus) {
+        mutate { state in
+            let feed = EndpointID.device(bus.feedUID)
+            if !state.isRouted(.primaryInput, kind: .input, to: feed) {
+                state.toggleRoute(from: .primaryInput, kind: .input, to: feed)
+            }
+        }
+        ensurePermission(for: .input)
     }
 
     func setBlockDisabledDevices(_ enabled: Bool) { mutate { $0.blockDisabledDevices = enabled } }

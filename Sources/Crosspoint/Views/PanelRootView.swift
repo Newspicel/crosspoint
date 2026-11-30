@@ -1,4 +1,5 @@
 import AudioPlatform
+import RouteCore
 import SwiftUI
 
 enum PanelPage {
@@ -23,6 +24,14 @@ struct PanelRootView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if model.capturePermission == .notDetermined || model.capturePermission == .denied {
                         PermissionNotice(model: model)
+                            .padding([.horizontal, .top], 10)
+                    }
+                    if let bus = model.silentSystemMicrophone {
+                        SilentMicrophoneNotice(model: model, bus: bus)
+                            .padding([.horizontal, .top], 10)
+                    }
+                    if model.microphonePermission == .denied, model.plan.sources.contains(where: { $0.kind == .input && !$0.routes.isEmpty }) {
+                        MicrophoneDeniedNotice()
                             .padding([.horizontal, .top], 10)
                     }
                     ScrollView(.vertical, showsIndicators: false) {
@@ -87,6 +96,64 @@ private struct PermissionNotice: View {
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
             }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.hoverFill))
+    }
+}
+
+/// Shown when the system microphone is a virtual mic that carries nothing.
+private struct SilentMicrophoneNotice: View {
+    var model: AppModel
+    var bus: VirtualBus
+
+    var body: some View {
+        Notice(title: "\(bus.name) is your system microphone, but nothing is pinned to it",
+               detail: "Apps that use the default microphone record silence right now.") {
+            Button("Send my microphone to it") { model.sendMicrophone(to: bus) }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+private struct MicrophoneDeniedNotice: View {
+    var body: some View {
+        Notice(title: "Crosspoint may not use microphones",
+               detail: "A microphone is pinned somewhere, but macOS blocks it. Turn it on in Privacy & Security.") {
+            Button("Open Privacy Settings") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .controlSize(.small)
+        }
+    }
+}
+
+private struct Notice<Action: View>: View {
+    var title: String
+    var detail: String
+    @ViewBuilder var action: Action
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: 300, alignment: .leading)
+            Spacer(minLength: 12)
+            action
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
