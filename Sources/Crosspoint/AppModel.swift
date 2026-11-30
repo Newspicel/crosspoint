@@ -520,6 +520,19 @@ final class AppModel {
                           isOnline: true, isPlaying: $0.isPlaying, tabs: previewTabs(for: $0.id))
             }
         }
+        // A browser whose tabs we know about gets a row even if it has not
+        // made a sound since Crosspoint started: a tab turned down to 0 is
+        // silent, and without the row there would be no slider to turn it
+        // up again.
+        for session in sessions where !session.tabs.isEmpty {
+            guard let bundleID = session.bundleID, !rows.contains(where: { $0.id == .app(bundleID) }) else { continue }
+            let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+            let name = path.map { FileManager.default.displayName(atPath: $0).replacingOccurrences(of: ".app", with: "") }
+                ?? bundleID
+            rows.append(SourceRow(id: .app(bundleID), kind: .app, name: name, subtitle: nil, symbol: nil,
+                                  bundlePath: path, isOnline: true, isPlaying: false,
+                                  tabs: session.tabs.map { tabRow($0, session: session.id) }))
+        }
         for (id, settings) in state.sources.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             guard id.appKey != nil, let name = settings.lastKnownName,
                   !rows.contains(where: { $0.id == id })

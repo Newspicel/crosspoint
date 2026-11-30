@@ -73,6 +73,7 @@
         type: PAGE_VOLUME_MESSAGE,
         volume: Math.min(1, Math.max(0, report.volume)),
         muted: report.muted === true,
+        playing: report.playing === true,
       }).catch(() => {});
     } catch (error) {
       // Orphaned.

@@ -416,15 +416,21 @@
     if (!player) return;
     let volume;
     let muted = false;
+    let playing = false;
     try {
       volume = player.getVolume() / 100;
       muted = typeof player.isMuted === 'function' && player.isMuted() === true;
+      // 1 = playing, 3 = buffering. The browser stops calling a tab
+      // "audible" once it is silent, so at volume 0 this is the only sign
+      // that the tab is in use and should stay within reach.
+      const state = typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
+      playing = state === 1 || state === 3;
     } catch (error) {
       return;
     }
     if (!Number.isFinite(volume)) return;
     volume = Math.min(1, Math.max(0, volume));
-    const report = JSON.stringify({ volume, muted });
+    const report = JSON.stringify({ volume, muted, playing });
     if (report === lastReport) return;
     lastReport = report;
     // A string survives the trip between the two JavaScript worlds as is.
@@ -452,7 +458,9 @@
   // in a volumechange on the video element.
   document.addEventListener('volumechange', reportPageVolume, true);
   // The player appears late, and YouTube swaps pages without reloading.
-  document.addEventListener('play', reportPageVolume, true);
+  for (const type of ['play', 'playing', 'pause', 'ended']) {
+    document.addEventListener(type, () => setTimeout(reportPageVolume, 0), true);
+  }
   document.addEventListener('yt-navigate-finish', () => {
     lastReport = null;
     reportPageVolume();

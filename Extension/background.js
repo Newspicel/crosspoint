@@ -82,7 +82,7 @@ const ready = (async () => {
       if (key.startsWith(SYNC_KEY)) {
         const tabId = Number(key.slice(SYNC_KEY.length));
         if (Number.isInteger(tabId) && value && typeof value.volume === 'number') {
-          synced.set(tabId, { volume: value.volume, muted: value.muted === true });
+          synced.set(tabId, { volume: value.volume, muted: value.muted === true, playing: value.playing === true });
         }
         continue;
       }
@@ -158,10 +158,10 @@ function forgetSync(tabId) {
 }
 
 /** The page's own player says what its volume is. */
-function pageVolumeReported(tabId, volume, muted) {
+function pageVolumeReported(tabId, volume, muted, playing) {
   const previous = synced.get(tabId);
-  if (previous && previous.volume === volume && previous.muted === muted) return;
-  const entry = { volume, muted };
+  if (previous && previous.volume === volume && previous.muted === muted && previous.playing === playing) return;
+  const entry = { volume, muted, playing };
   synced.set(tabId, entry);
   storeSession({ [SYNC_KEY + tabId]: entry });
   if (!previous) {
@@ -179,7 +179,8 @@ async function setTabVolume(tabId, value) {
   if (synced.has(tabId)) {
     // Hand it to the page's player. Shown at once; the player's own report
     // follows and has the last word.
-    const entry = { volume, muted: volume > 0 ? false : synced.get(tabId).muted };
+    const before = synced.get(tabId);
+    const entry = { volume, muted: volume > 0 ? false : before.muted, playing: before.playing };
     synced.set(tabId, entry);
     storeSession({ [SYNC_KEY + tabId]: entry });
     chrome.tabs.sendMessage(tabId, { type: SET_PAGE_VOLUME_MESSAGE, volume }, { frameId: 0 }).catch(() => {});
@@ -284,9 +285,12 @@ async function buildSnapshot() {
       // The player's own volume. A player muted with its own button shows
       // as 0; it is not the browser's tab mute.
       volume = page.muted ? 0 : page.volume;
-      // Listed while it plays or is tab-muted. YouTube remembers its volume
-      // for every tab, so "not at 100 %" says nothing about this one.
-      if (!audible && !muted) continue;
+      // Listed while it plays or is tab-muted. "Plays" comes from the player
+      // itself: a tab turned down to 0 is silent, and the browser no longer
+      // calls it audible, but it has to stay listed or it could never be
+      // turned up again. YouTube remembers its volume for every tab, so
+      // "not at 100 %" alone says nothing about this one.
+      if (!audible && !muted && !page.playing) continue;
     } else {
       volume = stored === undefined ? 1 : stored;
       if (!audible && !muted && volume === 1) continue;
@@ -295,7 +299,7 @@ async function buildSnapshot() {
       id: tab.id,
       title: cleanTitle(tab.title),
       host: hostOf(tab.url || tab.pendingUrl),
-      audible,
+      audible: audible || Boolean(page && page.playing),
       muted,
       volume,
     };
@@ -570,7 +574,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!Number.isInteger(tabId) || sender.frameId !== 0 || !isSyncedSite(sender.url || (sender.tab && sender.tab.url))) return false;
       if (typeof message.volume !== 'number' || !Number.isFinite(message.volume)) return false;
       const volume = Math.min(1, Math.max(0, message.volume));
-      ready.then(() => pageVolumeReported(tabId, volume, message.muted === true));
+      ready.then(() => pageVolumeReported(tabId, volume, message.muted === true, message.playing === true));
       return false;
     }
     case STATUS_MESSAGE:

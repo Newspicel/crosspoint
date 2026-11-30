@@ -62,6 +62,25 @@ async function background() {
   await settle();
   check("YouTube's own mute button shows as volume 0", lastTabs()[0].volume === 0);
 
+  // Turned all the way down: silent, so the browser stops calling it audible.
+  tabs = [{ ...tabs[0], audible: false }];
+  onMessage({ type: 'crosspoint:pageVolume', volume: 0, muted: true, playing: true }, youtube, () => {});
+  await settle();
+  check('a playing tab at volume 0 stays listed, so it can be turned up again', lastTabs() && lastTabs().length === 1 && lastTabs()[0].volume === 0);
+  onMessage({ type: 'crosspoint:pageVolume', volume: 0, muted: true, playing: false }, youtube, () => {});
+  await settle();
+  check('paused and silent, it leaves the list', lastTabs().length === 0);
+  onMessage({ type: 'crosspoint:pageVolume', volume: 0, muted: true, playing: true }, youtube, () => {});
+  await settle();
+  check('starting the video brings it back, still at 0', lastTabs().length === 1 && lastTabs()[0].volume === 0);
+  toTabs.length = 0;
+  port.msg.forEach(f => f({ type: 'setTabVolume', tabId: 7, volume: 0.5 }));
+  await settle();
+  check('and from there it can be turned up', toTabs.some(x => x.m.type === 'crosspoint:setPageVolume' && x.m.volume === 0.5) && lastTabs()[0].volume === 0.5);
+  tabs = [{ ...tabs[0], audible: true }];
+  onMessage({ type: 'crosspoint:pageVolume', volume: 0.5, muted: true, playing: true }, youtube, () => {});
+  await settle();
+
   onMessage({ type: 'crosspoint:pageVolume', volume: 0.1, muted: false }, { ...youtube, frameId: 4 }, () => {});
   onMessage({ type: 'crosspoint:pageVolume', volume: 0.1, muted: false },
             { id: 'ext', tab: { id: 7, url: 'https://example.com/' }, frameId: 0, url: 'https://example.com/' }, () => {});
@@ -81,6 +100,7 @@ async function page() {
   const calls = [];
   const player = { volume: 40, muted: false,
     getVolume() { return this.volume; }, setVolume(v) { calls.push('setVolume ' + v); this.volume = v; },
+    state: 1, getPlayerState() { return this.state; },
     isMuted() { return this.muted; }, unMute() { calls.push('unMute'); this.muted = false; } };
   document.getElementById = id => (id === 'movie_player' ? player : null);
   document.querySelectorAll = () => [];
@@ -96,11 +116,20 @@ async function page() {
 
   document.dispatchEvent(new CustomEvent('volumechange'));
   await tick();
-  check("the page reports the player's volume", reports.length === 1 && reports[0].volume === 0.4 && reports[0].muted === false);
+  check("the page reports the player's volume and that it plays", reports.length === 1 && reports[0].volume === 0.4 && reports[0].muted === false && reports[0].playing === true);
 
+  player.state = 2;
+  document.dispatchEvent(new CustomEvent('pause'));
+  await tick();
+  check('pausing is reported too', reports.length === 2 && reports[1].playing === false);
+  player.state = 1;
+  document.dispatchEvent(new CustomEvent('playing'));
+  await tick();
+
+  const before = reports.length;
   document.dispatchEvent(new CustomEvent('volumechange'));
   await tick();
-  check('an unchanged volume is not reported again', reports.length === 1);
+  check('an unchanged state is not reported again', reports.length === before);
 
   player.muted = true;
   document.dispatchEvent(new CustomEvent(EVENT + '-set-page-volume', { detail: 0.8 }));

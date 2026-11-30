@@ -97,6 +97,10 @@ final class PanelContainerView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        // A click on an empty part of the panel is not handled by anything
+        // inside it and travels up to here. Only a click in the shadow margin
+        // is a click outside.
+        guard !glassFrame.contains(convert(event.locationInWindow, from: nil)) else { return }
         onOutsideClick?()
     }
 }
