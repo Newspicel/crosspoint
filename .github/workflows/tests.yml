@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # The only hosted image with macOS 27 and Xcode 27, which the package needs to build and to
+    # run. It is a preview image: when macOS 27 becomes a regular one, use that label instead.
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      # The Swift packages, the browser extension, and the driver's load test. Nothing is
+      # installed and no audio device is needed.
+      - name: Tests
+        run: Scripts/test.sh
+
+      - name: Build the app
+        run: CODESIGN_IDENTITY=- Scripts/build-app.sh
