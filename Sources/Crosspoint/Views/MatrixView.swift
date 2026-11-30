@@ -264,6 +264,14 @@ private struct Corner: View {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                     summaryRow("Plays on", value: output?.name ?? "No output", online: output != nil)
                     summaryRow("Records from", value: input?.name ?? "No microphone", online: input != nil)
+                    if input != nil {
+                        GridRow {
+                            Text("Mic mode")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            MicModeButton()
+                        }
+                    }
                 }
                 .padding(.top, 5)
                 Spacer(minLength: 4)
@@ -298,6 +306,39 @@ private struct Corner: View {
                 .lineLimit(1)
                 .contentTransition(.opacity)
                 .animation(.gentle, value: value)
+        }
+    }
+}
+
+/// Shows the microphone mode macOS applies to Crosspoint and opens the
+/// system's picker for it. macOS does not let an app set the mode itself.
+private struct MicModeButton: View {
+    @State private var hovering = false
+
+    var body: some View {
+        // The choice is made in a system window, so look again regularly.
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            Button {
+                MicrophoneMode.showPicker()
+            } label: {
+                HStack(spacing: 3) {
+                    Text(MicrophoneMode.title)
+                        .font(.system(size: 11, weight: .medium))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hovering ? Color.hoverFill : .clear))
+                .padding(.horizontal, -5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .onHover { hovering = $0 }
+            .help("Opens the macOS picker for Crosspoint's microphone mode")
         }
     }
 }

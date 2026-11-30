@@ -66,3 +66,27 @@ public enum MicrophonePermission {
         }
     }
 }
+
+/// The system's microphone mode for this app (Standard, Voice Isolation,
+/// Wide Spectrum).
+///
+/// macOS keeps this choice per app and only lets the user change it, in
+/// its own picker. An app can read it and can ask for that picker to be
+/// shown; it cannot set the mode itself.
+public enum MicrophoneMode {
+    /// The mode the user picked for Crosspoint.
+    public static var title: String {
+        switch AVCaptureDevice.preferredMicrophoneMode {
+        case .standard: "Standard"
+        case .wideSpectrum: "Wide Spectrum"
+        case .voiceIsolation: "Voice Isolation"
+        @unknown default: "Unknown"
+        }
+    }
+
+    /// Opens the system's own picker, the one behind the microphone icon in
+    /// the menu bar.
+    public static func showPicker() {
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+}
