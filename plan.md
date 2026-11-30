@@ -111,7 +111,10 @@ direction when you connect something.
   behaves like theirs too, through macOS 27's expanded-interface session
   (`NSStatusItemExpandedInterfaceDelegate`): the menu bar tells the app
   when to open and close the panel and keeps the icon selected in between.
-  The button's own action stays as the way in should no session start.
+  The icon's button has no action of its own, as the session takes its
+  place. What the menu bar leaves to the app is a click on the icon while
+  the session runs: that closes the panel, and a second click within 0.3 s
+  of opening or closing is the other half of a double click and ignored.
   Closes on a click outside, can be pinned. Follows light and dark mode.
 - Only system label colours plus the user's accent colour. App icons are
   the only colourful things; orange and red appear only at the top of a

@@ -151,21 +151,15 @@ final class StatusItemController: NSObject {
     private let panel = MatrixPanel()
     private var hosting: NSHostingView<PanelRootView>!
     private var outsideClickMonitor: Any?
-    /// When the menu bar last began or ended a session for the panel.
-    private var lastSessionChange = Date.distantPast
-    /// When a click on the icon last closed the panel. Should the menu bar
-    /// take the rest of that same click for a new one, the panel must not
-    /// open again.
-    private var closedByIconClick = Date.distantPast
     /// When the panel last opened.
     private var openedAt = Date.distantPast
-    /// How long after the panel opened or closed another click on the icon
-    /// is taken for the second half of a double click and does nothing, so
-    /// that a double click opens the panel instead of opening and closing
-    /// it. The system's own double-click time, within sensible bounds.
-    private var cooldown: TimeInterval { min(max(NSEvent.doubleClickInterval, 0.3), 0.6) }
-    /// Set while the icon's selected look is ours to keep up, not the menu bar's.
-    private var highlightIsOurs = false
+    /// How long after a click on the icon another one counts as the second
+    /// half of a double click and does nothing, so that a double click is
+    /// one request to open or close and not one of each.
+    private static let doubleClick: TimeInterval = 0.3
+    /// Runs from a click on the icon that closed the panel until the menu
+    /// bar is told that the session is over. See where it is started.
+    private var lingering: Task<Void, Never>?
     private var showAttempts = 0
     private var contentSize: CGSize = .zero
     private var layoutScheduled = false
@@ -201,12 +195,11 @@ final class StatusItemController: NSObject {
         if let button = statusItem.button {
             button.image = Self.menuBarImage()
             button.setAccessibilityLabel("Crosspoint")
-            button.target = self
-            button.action = #selector(statusItemClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         // The menu bar opens and closes the panel: see the extension at the
-        // end of this file.
+        // end of this file. The button has no action of its own, which is
+        // what the session takes the place of; with one, the button still
+        // reacted to every click by itself.
         statusItem.expandedInterfaceDelegate = self
 
         hosting = NSHostingView(rootView: PanelRootView(
@@ -292,38 +285,6 @@ final class StatusItemController: NSObject {
     private var hiding: Int?
     private var fades = 0
 
-    /// The button's own action. On macOS 27 a click on the icon reaches the
-    /// panel as an expanded-interface session (see the end of this file),
-    /// which is what opens and closes it and keeps the icon selected. This
-    /// only acts where no session is involved: the right-click menu, and a
-    /// click that arrives without one.
-    @objc private func statusItemClicked() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showMenu()
-            return
-        }
-        guard statusItem.expandedInterfaceSession == nil,
-              Date().timeIntervalSince(lastSessionChange) > 0.5
-        else {
-            panelLog.notice("Icon: button action left to the menu bar's session")
-            return
-        }
-        // The same double-click rule as with a session.
-        if isVisible ? Date().timeIntervalSince(openedAt) < cooldown
-                     : Date().timeIntervalSince(closedByIconClick) < cooldown {
-            panelLog.notice("Icon: second click of a double click, nothing changes")
-            return
-        }
-        panelLog.notice("Icon: button action without a session, panel \(self.isVisible ? "closes" : "opens", privacy: .public)")
-        if isVisible { closedByIconClick = Date() }
-        togglePanel()
-        // The button takes its highlight away when its action returns.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.highlightIsOurs else { return }
-            self.statusItem.button?.highlight(true)
-        }
-    }
-
     /// For the measurement: the panel's window and content sizes, and how
     /// often the content was asked to take a size other than the window's.
     var panelGeometry: (window: CGSize, content: CGSize, refused: Int) {
@@ -346,58 +307,12 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// For the measurement: whether the icon shows as selected.
-    var statusItemIsHighlighted: Bool { statusItem.button?.isHighlighted ?? false }
-
-    /// For the measurement: a click delivered to the icon's button. This
-    /// exercises the button's own action only. A real click comes through
-    /// the menu bar, which this process cannot imitate.
-    func clickStatusItem() {
-        guard let window = statusItem.button?.window else { return }
-        func event(_ type: NSEvent.EventType) -> NSEvent? {
-            NSEvent.mouseEvent(with: type, location: NSPoint(x: window.frame.width / 2, y: window.frame.height / 2),
-                               modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                               windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                               clickCount: 1, pressure: 1)
-        }
-        guard let down = event(.leftMouseDown), let up = event(.leftMouseUp) else { return }
-        // The button follows the mouse until it comes up, taking that event
-        // from the queue, so it has to be waiting there already.
-        NSApp.postEvent(up, atStart: false)
-        NSApp.sendEvent(down)
-    }
-
-    private func showMenu() {
-        // A right-click may have begun a session of its own; the menu is
-        // what was asked for.
-        if statusItem.expandedInterfaceSession != nil, Date().timeIntervalSince(lastSessionChange) < 0.5 {
-            statusItem.expandedInterfaceSession?.cancel()
-            hide(animated: false)
-        }
-        let menu = NSMenu()
-        menu.addItem(withTitle: isVisible ? "Hide Crosspoint" : "Show Crosspoint",
-                     action: #selector(togglePanel), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Setup Guide…", action: #selector(showSetup), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Crosspoint", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
-    }
-
-    @objc private func showSetup() {
-        close()
-        openSetup()
-    }
-
-    @objc private func togglePanel() {
-        isVisible ? close() : show()
-    }
-
     /// Closes the panel for a reason of our own (a click elsewhere, Escape,
     /// the setup guide): the menu bar is told that its session is over, so
     /// the icon stops looking selected.
     func close() {
+        lingering?.cancel()
+        lingering = nil
         statusItem.expandedInterfaceSession?.cancel()
         hide()
     }
@@ -419,6 +334,8 @@ final class StatusItemController: NSObject {
         hiding = nil
         guard !panel.isVisible || interrupted else { return }
         openedAt = Date()
+        lingering?.cancel()
+        lingering = nil
         model.panelVisibilityChanged(true)
         anchor = currentAnchor()
         layoutPanel()
@@ -432,12 +349,6 @@ final class StatusItemController: NSObject {
             panel.animator().alphaValue = 1
             panel.animator().setFrame(target, display: true)
         }
-        // Inside a session the menu bar shows the icon as selected by itself.
-        if statusItem.expandedInterfaceSession == nil {
-            highlightIsOurs = true
-            statusItem.button?.highlight(true)
-        }
-
         if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
@@ -449,28 +360,40 @@ final class StatusItemController: NSObject {
                 // icon arrives here like a click in any other app.
                 if let icon = self.statusItem.button?.window?.frame,
                    icon.insetBy(dx: -2, dy: -2).contains(location) {
-                    if self.statusItem.expandedInterfaceSession != nil {
-                        if Date().timeIntervalSince(self.openedAt) < self.cooldown {
-                            panelLog.notice("Icon: second click of a double click, panel stays open")
-                            return
-                        }
-                        // Inside a session the menu bar starts nothing new
-                        // for this click and ends nothing either: closing on
-                        // a second click is ours to do, pinned or not.
-                        panelLog.notice("Icon: click on the icon during its session, panel closes")
-                        self.closedByIconClick = Date()
-                        self.close()
-                    } else {
-                        // Without a session the same click arrives once more
-                        // as the button's action, which toggles the panel.
-                        // Closing here as well would open it again.
-                        panelLog.notice("Icon: click on the icon without a session, left to the button")
-                    }
+                    self.iconClickedWhileOpen()
                     return
                 }
                 guard !self.model.isPinned else { return }
                 self.close()
             }
+        }
+    }
+
+    /// A click on the icon while the panel is open. During a session the
+    /// menu bar neither ends it for such a click nor reports the click to
+    /// its delegate, so closing on a second click is done here.
+    private func iconClickedWhileOpen() {
+        guard statusItem.expandedInterfaceSession != nil else {
+            // No session yet (the panel was opened by the app itself): the
+            // menu bar begins one for this click, and that closes the panel.
+            return
+        }
+        if lingering != nil || Date().timeIntervalSince(openedAt) < Self.doubleClick {
+            panelLog.notice("Icon: second click of a double click, nothing changes")
+            return
+        }
+        panelLog.notice("Icon: click on the icon during its session, panel closes")
+        hide()
+        // The session is kept for a moment longer. Ended at once, a second
+        // click right behind this one would begin a new session: the icon
+        // would light up again and the panel would have to open or be
+        // refused, and either shows as a flicker. While the session runs
+        // the menu bar starts nothing, so that click simply does nothing.
+        lingering = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.doubleClick))
+            guard let self, !Task.isCancelled else { return }
+            self.lingering = nil
+            self.statusItem.expandedInterfaceSession?.cancel()
         }
     }
 
@@ -484,10 +407,6 @@ final class StatusItemController: NSObject {
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
-        }
-        if highlightIsOurs {
-            highlightIsOurs = false
-            statusItem.button?.highlight(false)
         }
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = animated ? 0.12 : 0
@@ -563,24 +482,29 @@ final class StatusItemController: NSObject {
 
 /// The menu bar's side of opening and closing. A menu bar item that shows a
 /// window of its own instead of a menu tells macOS so by having this
-/// delegate; macOS then treats the window like a menu: one click begins a
-/// session, the icon stays selected for as long as it lasts, and a second
-/// click, another menu or the keyboard ends it.
+/// delegate. A click on the icon then begins a session: the delegate shows
+/// its window and the menu bar keeps the icon selected until the session
+/// ends, which it does when the user moves on in the menu bar or when the
+/// app cancels it.
 extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ statusItem: NSStatusItem, didBegin expandedInterfaceSession: NSStatusItemExpandedInterfaceSession) {
-        lastSessionChange = Date()
-        if Date().timeIntervalSince(closedByIconClick) < cooldown {
-            panelLog.notice("Icon: the menu bar began a session for the click that closed the panel, turned down")
+        if isVisible {
+            // The panel was open without a session (the app opened it, for
+            // example after the setup guide). A click on the icon of an
+            // open panel closes it.
+            panelLog.notice("Icon: the menu bar began a session over an open panel, panel closes")
             expandedInterfaceSession.cancel()
+            hide()
             return
         }
-        panelLog.notice("Icon: the menu bar began a session, panel \(self.isVisible ? "already open" : "opens", privacy: .public)")
+        panelLog.notice("Icon: the menu bar began a session, panel opens")
         show()
     }
 
     func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
-        lastSessionChange = Date()
-        panelLog.notice("Icon: the menu bar ended the session, panel \(self.isVisible ? "closes" : "already closed", privacy: .public)")
+        panelLog.notice("Icon: the session ended, panel \(self.isVisible ? "closes" : "already closed", privacy: .public)")
+        lingering?.cancel()
+        lingering = nil
         hide(animated: animated)
     }
 }
