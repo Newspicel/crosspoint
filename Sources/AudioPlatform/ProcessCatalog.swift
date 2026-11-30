@@ -132,6 +132,12 @@ struct ProcessCatalog {
         "com.apple.WebKit.GPU": "Web Content",
     ]
 
+    /// Bundles whose icon stands in for a system service that has none of
+    /// its own. System Sounds borrows the Sound pane of System Settings.
+    private static let friendlyIcons = [
+        "systemsoundserverd": "/System/Library/ExtensionKit/Extensions/Sound.appex",
+    ]
+
     private static func resolve(pid: pid_t, path: String) -> Identity {
         let executable = (path as NSString).lastPathComponent
         // Only runtimes that host other programs need their command line.
@@ -158,8 +164,9 @@ struct ProcessCatalog {
 
         case .helper(let fallbackName):
             if let bundle = owningBundle(of: pid) { return bundleIdentity(bundle) }
+            let icon = friendlyIcons[fallbackName].flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
             return Identity(key: "proc:" + fallbackName, name: friendlyNames[fallbackName] ?? fallbackName,
-                            bundlePath: nil, iconPath: nil)
+                            bundlePath: icon, iconPath: nil)
         }
     }
 

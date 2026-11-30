@@ -6,10 +6,11 @@ import Observation
 enum IconProvider {
     private static var cache: [String: NSImage] = [:]
 
-    /// Icon for a path that is either an app bundle or an image file.
+    /// Icon for a path that is either a bundle or an image file.
     static func icon(path: String?) -> NSImage? {
         guard let path else { return nil }
-        return path.hasSuffix(".app") ? icon(bundlePath: path, iconPath: nil) : icon(bundlePath: nil, iconPath: path)
+        let isBundle = path.hasSuffix(".app") || path.hasSuffix(".appex")
+        return isBundle ? icon(bundlePath: path, iconPath: nil) : icon(bundlePath: nil, iconPath: path)
     }
 
     static func icon(bundlePath: String?, iconPath: String?) -> NSImage? {
