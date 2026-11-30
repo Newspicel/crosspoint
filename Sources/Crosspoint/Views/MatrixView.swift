@@ -310,35 +310,79 @@ private struct Corner: View {
     }
 }
 
-/// The microphone mode macOS applies to one app's recording, as a menu
-/// that switches it directly. With no app given it is Crosspoint's own.
+/// The microphone mode macOS applies to one app's recording. With no app
+/// given it is Crosspoint's own.
+///
+/// macOS is only asked about the mode when this is clicked. Asking on its
+/// own, every time the panel opens, appears to make macOS put its
+/// microphone item back into the menu bar. So the label shows the mode as
+/// it was the last time the menu was used here, which can be out of date
+/// if it was changed in Control Center since.
 private struct MicModeMenu: View {
-    var bundleID: String = MicrophoneMode.ownBundleID
+    var bundleID: String
+    @AppStorage private var remembered: Int
+    @State private var hovering = false
+
+    init(bundleID: String = MicrophoneMode.ownBundleID) {
+        self.bundleID = bundleID
+        _remembered = AppStorage(wrappedValue: -1, "micMode." + bundleID)
+    }
 
     var body: some View {
-        // The mode can also be changed in Control Center, so look again regularly.
-        TimelineView(.periodic(from: .now, by: 2)) { _ in
-            let current = MicrophoneMode.current(for: bundleID)
-            let supported = MicrophoneMode.supported(for: bundleID)
-            Menu {
-                ForEach(supported, id: \.self) { mode in
-                    Toggle(mode.title, isOn: Binding(
-                        get: { current == mode },
-                        set: { _ in MicrophoneMode.set(mode, for: bundleID) }))
-                }
-            } label: {
-                Text(current?.title ?? "Standard")
+        Button(action: showMenu) {
+            HStack(spacing: 3) {
+                Text(MicrophoneMode(rawValue: remembered)?.title ?? "Choose")
                     .font(.system(size: 11, weight: .medium))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
             }
-            .menuStyle(.borderlessButton)
-            .controlSize(.small)
-            .fixedSize()
-            // Line the text up with the values above it.
-            .padding(.leading, -3)
-            .disabled(supported.count < 2)
-            .help("Microphone mode macOS applies to this recording")
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(hovering ? Color.hoverFill : .clear))
+            .padding(.horizontal, -5)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering = $0 }
+        .help("Microphone mode macOS applies to this recording")
     }
+
+    private func showMenu() {
+        let current = MicrophoneMode.current(for: bundleID)
+        remembered = current?.rawValue ?? -1
+        let menu = NSMenu()
+        for mode in MicrophoneMode.supported(for: bundleID) {
+            let item = ClosureMenuItem(title: mode.title) {
+                MicrophoneMode.set(mode, for: bundleID)
+                remembered = mode.rawValue
+            }
+            item.state = mode == current ? .on : .off
+            menu.addItem(item)
+        }
+        if menu.items.isEmpty {
+            menu.addItem(withTitle: "Not available for this app", action: nil, keyEquivalent: "")
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+/// A menu item that runs a closure.
+private final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func run() { handler() }
 }
 
 /// The Mac's own volume, the same one the volume keys and the headphones
@@ -704,8 +748,7 @@ struct DestinationControls: View {
             if column.isOnline, model.isBluetooth(column), let uid = column.deviceUID {
                 HeadphoneControls(deviceUID: uid, sample: model.sampleHeadphones)
             }
-            if let bundleID = column.id.listenerKey, MicrophoneMode.isAvailable,
-               MicrophoneMode.supported(for: bundleID).count > 1 {
+            if let bundleID = column.id.listenerKey, MicrophoneMode.isAvailable {
                 Divider()
                 HStack {
                     Text("Mic mode in \(column.name)")

@@ -158,7 +158,12 @@ final class AppModel {
     func refreshPermissions() {
         guard engine != nil else { return }
         capturePermission = AudioCapturePermission.status
-        microphonePermission = MicrophonePermission.status
+        // Once allowed there is nothing to learn from asking again, and this
+        // runs every time the panel opens: leave macOS's microphone
+        // machinery alone unless there is a reason to touch it.
+        if microphonePermission != .authorized {
+            microphonePermission = MicrophonePermission.status
+        }
     }
 
     func requestCapturePermission() {
