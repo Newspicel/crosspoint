@@ -295,6 +295,18 @@ private struct Corner: View {
                     model.isPinned.toggle()
                 }
                 ToolButton(symbol: "gearshape", help: "Settings", action: openSettings)
+                if let release = model.updater.available {
+                    if model.updater.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 26, height: 26)
+                    } else {
+                        ToolButton(symbol: "arrow.down.circle.fill", active: true,
+                                   help: "Crosspoint \(release.version) is available. Click to update.") {
+                            model.updater.install()
+                        }
+                    }
+                }
             }
             .padding(.top, 8)
             .padding(.leading, 2)
@@ -324,18 +336,16 @@ private struct Corner: View {
                             }
                         }
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(output?.name ?? "No output")
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                            .contentTransition(.opacity)
+                        OutputPicker(model: model, output: output)
                         HStack(spacing: 6) {
-                            Text(model.lampTestNote
+                            Text(model.lampTestNote ?? model.outputNote
                                 ?? (output == nil ? "Connect or switch on an output" : "System output"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .contentTransition(.opacity)
                                 .animation(.gentle, value: model.lampTestNote)
+                                .animation(.gentle, value: model.outputNote)
                             Spacer(minLength: 4)
                             if let output, let battery = model.battery(of: output) {
                                 BatteryLine(status: battery)
@@ -398,6 +408,56 @@ private struct MicModeMenu: View {
         }
         if menu.items.isEmpty {
             menu.addItem(withTitle: "Not available for this app", action: nil, keyEquivalent: "")
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+/// The name of the system output, and the way to change it: a menu of the
+/// connected outputs, and of headphones this Mac knows that could connect.
+private struct OutputPicker: View {
+    var model: AppModel
+    var output: DeviceInfo?
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: showMenu) {
+            HStack(spacing: 4) {
+                Text(output?.name ?? "No output")
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                    .contentTransition(.opacity)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(hovering ? .secondary : .tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering = $0 }
+        .help("Choose the output macOS plays on")
+    }
+
+    private func showMenu() {
+        let menu = NSMenu()
+        for device in model.selectableOutputs {
+            let item = ClosureMenuItem(title: device.name) { model.useAsSystemOutput(device.uid) }
+            item.state = device.uid == output?.uid ? .on : .off
+            menu.addItem(item)
+        }
+        let waiting = model.connectableOutputs
+        if !waiting.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "Not connected"))
+            for device in waiting {
+                let item = ClosureMenuItem(title: "Connect \(device.name)") { model.connectOutput(device) }
+                item.isEnabled = model.connectingOutput == nil
+                menu.addItem(item)
+            }
+        }
+        if menu.items.isEmpty {
+            menu.addItem(withTitle: "No outputs", action: nil, keyEquivalent: "")
         }
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
@@ -744,6 +804,7 @@ private struct DestinationHeader: View {
         .onHover { hovering = $0 }
         .popover(isPresented: $showingControls, arrowEdge: .top) {
             DestinationControls(model: model, column: column)
+                .tint(model.accent)
         }
         .help(column.subtitle.map { "\(column.name), \($0)" } ?? column.name)
         .accessibilityLabel(column.name)

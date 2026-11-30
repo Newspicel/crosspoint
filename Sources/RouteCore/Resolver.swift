@@ -62,6 +62,10 @@ public enum Resolver {
         if !state.enforceDefaultOutput, let system = environment.defaultOutputUID, available.contains(system) {
             return system
         }
+        // An output picked by hand in the panel goes ahead of the list.
+        if state.enforceDefaultOutput, let chosen = state.chosenOutputUID, available.contains(chosen) {
+            return chosen
+        }
         return pick(priority: state.outputPriority, available: available, fallback: environment.defaultOutputUID)
     }
 

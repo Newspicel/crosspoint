@@ -26,6 +26,9 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("AppKit"),
+                // Only to ask headphones to connect; see BluetoothConnect.swift.
+                .linkedFramework("IOBluetooth"),
+                .linkedFramework("CoreBluetooth"),
             ]
         ),
 

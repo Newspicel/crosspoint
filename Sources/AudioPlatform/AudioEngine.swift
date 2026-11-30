@@ -148,6 +148,15 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         queue.async { [self] in refreshEnvironment() }
     }
 
+    /// Makes a connected device the output macOS plays on.
+    public func setSystemOutput(uid: String) {
+        queue.async { [self] in
+            guard !stopped else { return }
+            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
+            scheduleRefresh()
+        }
+    }
+
     /// Releases every tap so no app stays muted. Blocks until done.
     public func shutdown() {
         queue.sync {

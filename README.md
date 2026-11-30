@@ -18,6 +18,9 @@ output is a column. Put a pin where two should meet.
 - **Follow your devices.** Pins on the system output move with macOS when
   headphones connect or run out of battery. A priority list can keep macOS
   on the device you prefer.
+- **Pick the output.** The name of the system output is a menu: choose
+  another connected output, or headphones that are not connected yet, and
+  they are connected first.
 - **Switch devices off.** A switched-off output or microphone is hidden,
   unused, and closed to every other app. AirPods with their microphone off
   cannot drop into call quality.
@@ -25,10 +28,16 @@ output is a column. Put a pin where two should meet.
   browser its own volume. On YouTube it is YouTube's own slider.
 - **AirPods.** Battery of both earbuds and the case right in the panel,
   listening mode in the output's controls.
+- **Yours.** An accent colour of your choice, and a button in the panel
+  when a newer release is out.
 
 Requires macOS 27 on Apple Silicon.
 
 ## Install
+
+Download `Crosspoint-x.y.z.zip` from the
+[latest release](https://github.com/Newspicel/crosspoint/releases/latest),
+unpack it and move Crosspoint to Applications. Or build it yourself:
 
 ```bash
 Scripts/build-app.sh
@@ -87,6 +96,34 @@ node Extension/test/restart.test.js Extension/background.js
 ```bash
 node Extension/test/youtube.test.js Extension
 ```
+
+Every push runs these on GitHub (`.github/workflows/tests.yml`).
+
+### Releases
+
+Pushing a tag builds that version and publishes it:
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
+
+Without further setup the build has an ad hoc signature: it runs, but macOS
+warns after the download, and the app's own update button opens the release
+page instead of installing. With these repository secrets the release is
+signed and notarised, and running copies signed by the same team update
+themselves:
+
+| Secret | What it is |
+| --- | --- |
+| `DEVELOPER_ID_P12` | A "Developer ID Application" certificate with its key, exported as .p12, base64-encoded |
+| `DEVELOPER_ID_P12_PASSWORD` | The password chosen at export |
+| `NOTARY_APPLE_ID` | Apple ID of the developer account |
+| `NOTARY_PASSWORD` | An app-specific password for it |
+| `NOTARY_TEAM_ID` | The team ID |
 
 `plan.md` describes the design. `Crosspoint --diagnose` prints what Core
 Audio reports, `Crosspoint --status` asks the running app what it is

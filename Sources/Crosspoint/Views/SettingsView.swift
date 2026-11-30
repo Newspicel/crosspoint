@@ -6,6 +6,9 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var model: AppModel
     var openSetup: () -> Void = {}
+    /// How tall the page gets before it scrolls. Snapshots lift the limit
+    /// to show all of it.
+    var maxHeight: CGFloat = 620
 
     @State private var launchAtLogin = SystemIntegration.launchesAtLogin
     @State private var driverInstalled = SystemIntegration.isDriverInstalled
@@ -16,6 +19,7 @@ struct SettingsView: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 general
+                appearance
                 priority(title: "Outputs", devices: model.outputPriority, input: false,
                          note: "Pins on the system output follow macOS when it moves to another device. With \"Keep system output on the priority list\" on, that is always the first connected device here. Drag to reorder. A switched-off output is hidden, never played to, and the system output is moved off it.")
                 priority(title: "Microphones", devices: model.inputPriority, input: true,
@@ -23,6 +27,7 @@ struct SettingsView: View {
                 virtualMicrophones
                 browserTabs
                 permissions
+                updates
                 Button("Run the setup guide again", action: openSetup)
                     .controlSize(.small)
                 if let message {
@@ -40,7 +45,7 @@ struct SettingsView: View {
         // The soft fade macOS puts on scroll edges swallowed the first heading.
         .scrollEdgeEffectHidden()
         .frame(width: 420)
-        .frame(maxHeight: 620)
+        .frame(maxHeight: maxHeight)
         .animation(.gentle, value: message)
     }
 
@@ -72,6 +77,44 @@ struct SettingsView: View {
                       detail: "No app can open a device you switched off, so a switched-off microphone cannot be picked or shared by accident, and AirPods with their microphone off cannot drop into the low-quality call mode. This holds while Crosspoint is running. A device that both plays and records is only held once both sides are off.",
                       isOn: Binding(get: { model.state.blockDisabledDevices },
                                     set: { model.setBlockDisabledDevices($0) }))
+        }
+    }
+
+    private var appearance: some View {
+        SettingsGroup(title: "Appearance") {
+            AccentRow(selected: model.state.accentColor) { model.setAccentColor($0) }
+        }
+    }
+
+    private var updates: some View {
+        SettingsGroup(title: "Updates",
+                      note: "A new release is installed in place when it is signed by the same developer as this copy. Otherwise the button opens its page on GitHub.") {
+            StatusRow(title: updateTitle, good: model.updater.available == nil && model.updater.lastChecked != nil) {
+                if model.updater.isBusy {
+                    ProgressView().controlSize(.small)
+                } else if let release = model.updater.available {
+                    Button("Update to \(release.version.description)") { model.updater.install() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("Check now") { Task { await model.updater.check() } }
+                }
+            }
+            RowDivider()
+            ToggleRow(title: "Check for updates automatically",
+                      detail: "Asks GitHub once a day whether there is a newer release. Nothing about you or this Mac is sent.",
+                      isOn: Binding(get: { model.state.checkForUpdates }, set: { model.setCheckForUpdates($0) }))
+        }
+    }
+
+    private var updateTitle: String {
+        let version = Updater.currentVersion.map { "Version \($0)" } ?? "This build"
+        if let release = model.updater.available { return "Version \(release.version) is available" }
+        switch model.updater.phase {
+        case .failed(let reason): return reason
+        case .checking: return "Checking…"
+        case .downloading: return "Downloading…"
+        case .installing: return "Installing…"
+        case .idle: return model.updater.lastChecked == nil ? version : "\(version) is the newest"
         }
     }
 
@@ -226,6 +269,96 @@ struct DevicePriorityList: View {
             .scrollDisabled(true)
             .environment(\.defaultMinListRowHeight, 32)
             .frame(height: CGFloat(devices.count) * 32 + 8)
+        }
+    }
+}
+
+/// The accent colour: the system's own, a few fixed ones, or any hue.
+private struct AccentRow: View {
+    /// "#RRGGBB", or `nil` for the system's colour.
+    var selected: String?
+    var choose: (String?) -> Void
+
+    private static let presets: [(name: String, hex: String)] = [
+        ("Blue", "#0A84FF"), ("Purple", "#A550E8"), ("Pink", "#F0447A"), ("Red", "#F0453A"),
+        ("Orange", "#F28C0A"), ("Yellow", "#D9A800"), ("Green", "#2DB84D"), ("Teal", "#1FA7BD"),
+        ("Graphite", "#8A8A90"),
+    ]
+
+    private var isCustom: Bool {
+        selected != nil && !Self.presets.contains { $0.hex == selected }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Text("Accent colour").font(.system(size: 12.5))
+                Spacer()
+                Button("Same as macOS") { choose(nil) }
+                    .controlSize(.small)
+                    .disabled(selected == nil)
+            }
+            HStack(spacing: 8) {
+                ForEach(Self.presets, id: \.hex) { preset in
+                    Button { choose(preset.hex) } label: {
+                        Circle()
+                            .fill(Color(hex: preset.hex) ?? .accentColor)
+                            .frame(width: 18, height: 18)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
+                            .padding(3)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(selected == preset.hex ? 0.55 : 0),
+                                                           lineWidth: 1.5))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .help(preset.name)
+                }
+            }
+            HueStrip(hex: isCustom ? selected : nil) { choose($0) }
+                .frame(height: 14)
+                .help("Any other colour")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+}
+
+/// A strip of every hue. Click or drag to pick one.
+private struct HueStrip: View {
+    /// The picked colour if it came from this strip, for the marker.
+    var hex: String?
+    var choose: (String) -> Void
+
+    private static let saturation = 0.78
+    private static let brightness = 0.92
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: stride(from: 0.0, through: 1.0, by: 1.0 / 12).map {
+                            Color(hue: $0, saturation: Self.saturation, brightness: Self.brightness)
+                        },
+                        startPoint: .leading, endPoint: .trailing))
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
+                    .frame(height: 8)
+                if let hex, let hue = Color.hue(ofHex: hex) {
+                    Circle()
+                        .fill(Color(hex: hex) ?? .white)
+                        .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+                        .frame(width: 14, height: 14)
+                        .offset(x: min(max(hue * width - 7, 0), width - 14))
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let hue = min(max(value.location.x / width, 0), 1)
+                choose(Color.hex(hue: hue, saturation: Self.saturation, brightness: Self.brightness))
+            })
         }
     }
 }

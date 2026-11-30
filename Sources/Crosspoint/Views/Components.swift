@@ -368,6 +368,36 @@ struct SettingsGroup<Content: View>: View {
     }
 }
 
+extension Color {
+    /// From "#RRGGBB". `nil` for anything else.
+    init?(hex: String) {
+        guard let color = NSColor(hex: hex) else { return nil }
+        self.init(nsColor: color)
+    }
+
+    static func hex(hue: Double, saturation: Double, brightness: Double) -> String {
+        let color = NSColor(colorSpace: .sRGB, hue: hue, saturation: saturation, brightness: brightness, alpha: 1)
+        return String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                      Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
+    }
+
+    /// Where on the hue strip this colour sits, 0...1.
+    static func hue(ofHex hex: String) -> Double? {
+        NSColor(hex: hex).map { Double($0.hueComponent) }
+    }
+}
+
+extension NSColor {
+    convenience init?(hex: String) {
+        let digits = hex.dropFirst()
+        guard hex.hasPrefix("#"), digits.count == 6, digits.allSatisfy(\.isHexDigit),
+              let value = UInt32(digits, radix: 16)
+        else { return nil }
+        self.init(srgbRed: CGFloat((value >> 16) & 0xFF) / 255, green: CGFloat((value >> 8) & 0xFF) / 255,
+                  blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+    }
+}
+
 struct RowDivider: View {
     var body: some View {
         Rectangle().fill(Color.line).frame(height: 0.5).padding(.leading, 12)

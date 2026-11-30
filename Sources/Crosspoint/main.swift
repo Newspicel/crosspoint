@@ -56,6 +56,10 @@ if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.cou
                         columnControls: arguments.contains("--column-controls"),
                         notice: arguments.contains("--notice"),
                         lampTest: arguments.contains("--lamp-test"),
+                        accent: arguments.firstIndex(of: "--accent")
+                            .flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil },
+                        update: arguments.contains("--update"),
+                        whole: arguments.contains("--whole"),
                         dark: !arguments.contains("--light"))
     }
     exit(0)

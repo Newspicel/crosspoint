@@ -77,6 +77,7 @@ struct SetupView: View {
             footer
         }
         .frame(width: Self.size.width, height: Self.size.height)
+        .tint(model.accent)
         .task {
             // Permissions and the driver change outside the app (System
             // Settings, the password dialog); keep the checkmarks honest.

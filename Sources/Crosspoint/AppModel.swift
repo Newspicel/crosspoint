@@ -88,6 +88,15 @@ final class AppModel {
     private(set) var lampTest = 0
     /// What the corner says while a lamp test runs.
     private(set) var lampTestNote: String?
+    /// What the corner says about picking or connecting an output, while
+    /// there is something to say.
+    private(set) var outputNote: String?
+    /// The output that is being asked to connect right now.
+    private(set) var connectingOutput: String?
+    @ObservationIgnored private var outputNotes = 0
+    /// An output to make the system's as soon as it shows up, and how long
+    /// to wait for it.
+    @ObservationIgnored private var awaitedOutput: (uid: String, until: Date)?
     @ObservationIgnored private var panelVisible = false
     /// Headphone state shown in snapshots, where there is no Bluetooth.
     @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
@@ -96,6 +105,7 @@ final class AppModel {
     @ObservationIgnored private var batteryTask: Task<Void, Never>?
 
     let meters = MeterStore()
+    let updater = Updater()
 
     @ObservationIgnored private let engine: AudioEngine?
     @ObservationIgnored private let store: StateStore?
@@ -125,6 +135,7 @@ final class AppModel {
             self.meters.devices = engine.levels.devices
         }
         engine.start()
+        updater.setAutomatic(state.checkForUpdates && SystemIntegration.isRunningFromBundle)
 
         bridge?.onSessionsChanged = { [weak self] sessions in self?.sessions = sessions }
         do {
@@ -227,6 +238,18 @@ final class AppModel {
         engine?.setMetering(panelVisible && state.levelMeters && capturePermission == .authorized)
     }
 
+    /// The colour picked in Settings, `nil` for the system's own.
+    var accent: Color? { state.accentColor.flatMap { Color(hex: $0) } }
+
+    func setAccentColor(_ hex: String?) {
+        mutate { $0.accentColor = hex }
+    }
+
+    func setCheckForUpdates(_ enabled: Bool) {
+        mutate { $0.checkForUpdates = enabled }
+        updater.setAutomatic(enabled && SystemIntegration.isRunningFromBundle)
+    }
+
     func setLevelMeters(_ enabled: Bool) {
         mutate { $0.levelMeters = enabled }
         updateMetering()
@@ -288,6 +311,7 @@ final class AppModel {
     private func environmentDidChange() {
         guard let engine else { return }
         let bluetoothBefore = environment.outputs.filter { $0.kind == .bluetooth }.map(\.uid)
+        let outputsBefore = Set(environment.outputs.map(\.uid))
         environment = engine.environment
         apps = engine.apps
         // Headphones that just connected: read their battery now, so it is
@@ -312,6 +336,12 @@ final class AppModel {
         next.noteDevices(outputs: environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid),
                          inputs: environment.inputs.filter { !$0.isCrosspointBus }.map(\.uid))
         next.rememberDeviceNames(environment.outputs + environment.inputs)
+        // An output picked by hand gives way when it disconnects or when
+        // something the list ranks higher connects. The first report after
+        // launch is not "everything just connected".
+        let connected = environment.outputs.filter { !$0.isCrosspointBus }.map(\.uid)
+        next.reviewChosenOutput(connected: connected,
+                                appeared: outputsBefore.isEmpty ? [] : Set(connected).subtracting(outputsBefore))
         rememberNames(in: &next)
         welcomeListeners(in: &next)
         if next != state {
@@ -319,6 +349,77 @@ final class AppModel {
             store?.save(state)
         }
         applyPlan()
+        // Headphones that were asked to connect have arrived.
+        if let awaited = awaitedOutput {
+            if connected.contains(awaited.uid) {
+                awaitedOutput = nil
+                useAsSystemOutput(awaited.uid)
+            } else if awaited.until < Date() {
+                awaitedOutput = nil
+            }
+        }
+    }
+
+    // MARK: Picking the system output
+
+    /// Connected outputs that can be the one macOS plays on.
+    var selectableOutputs: [DeviceInfo] {
+        environment.outputs.filter { !$0.isCrosspointBus && state.isEnabled($0.uid, input: false) }
+    }
+
+    /// Headphones this Mac knows that are not connected right now.
+    var connectableOutputs: [DeviceInfo] {
+        state.connectableOutputs(connected: environment.outputs.map(\.uid))
+    }
+
+    /// Makes a connected output the one macOS plays on. With "keep the
+    /// system output on the priority list" on, the list would move it
+    /// straight back, so the pick is remembered and goes ahead of the list
+    /// until that device disconnects or a higher one connects.
+    func useAsSystemOutput(_ uid: String) {
+        guard selectableOutputs.contains(where: { $0.uid == uid }) else { return }
+        if state.enforceDefaultOutput {
+            mutate { $0.chosenOutputUID = uid }
+        } else {
+            engine?.setSystemOutput(uid: uid)
+        }
+    }
+
+    /// Asks headphones to connect and plays on them once they have.
+    func connectOutput(_ device: DeviceInfo) {
+        guard connectingOutput == nil else { return }
+        connectingOutput = device.uid
+        awaitedOutput = (device.uid, Date().addingTimeInterval(40))
+        say("Connecting to \(device.name)…", for: 20)
+        Task { [weak self] in
+            let outcome = await BluetoothConnect.connect(deviceUID: device.uid)
+            guard let self else { return }
+            self.connectingOutput = nil
+            switch outcome {
+            case .connected:
+                // Core Audio lists it a moment later; `environmentDidChange`
+                // takes it from there.
+                self.say("\(device.name) connected", for: 3)
+                self.engine?.refresh()
+            case .notAllowed:
+                self.awaitedOutput = nil
+                self.say("Allow Bluetooth for Crosspoint, then try again", for: 8)
+            case .failed:
+                self.awaitedOutput = nil
+                self.say("\(device.name) did not answer", for: 6)
+            }
+        }
+    }
+
+    private func say(_ note: String, for seconds: Double) {
+        outputNotes += 1
+        let run = outputNotes
+        outputNote = note
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, self.outputNotes == run else { return }
+            self.outputNote = nil
+        }
     }
 
     /// Keeps the names of configured apps, so they can still be shown when
@@ -479,7 +580,13 @@ final class AppModel {
 
     func setBlockDisabledDevices(_ enabled: Bool) { mutate { $0.blockDisabledDevices = enabled } }
 
-    func setEnforceDefaultOutput(_ enabled: Bool) { mutate { $0.enforceDefaultOutput = enabled } }
+    func setEnforceDefaultOutput(_ enabled: Bool) {
+        mutate {
+            $0.enforceDefaultOutput = enabled
+            // The list decides again from here, in either direction.
+            $0.chosenOutputUID = nil
+        }
+    }
     func setEnforceDefaultInput(_ enabled: Bool) { mutate { $0.enforceDefaultInput = enabled } }
 
     /// Whether this browser's extension is talking to us right now. The only

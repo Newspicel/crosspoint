@@ -72,6 +72,7 @@ struct PanelRootView: View {
             }
         }
         .fixedSize()
+        .tint(model.accent)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { onSizeChange($0) }
         // Pinned to the top while the panel catches up with a new size, so
         // nothing slides when a page is taller or shorter than the last.

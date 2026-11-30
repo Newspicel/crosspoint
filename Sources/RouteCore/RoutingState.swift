@@ -101,6 +101,15 @@ public struct RoutingState: Codable, Equatable, Sendable {
     /// Names of devices by UID, as last seen, so a device on a priority
     /// list is still shown by name while it is unplugged.
     public var deviceNames: [String: String] = [:]
+    /// The output picked by hand in the panel while "keep the system output
+    /// on the priority list" is on. It is the system output ahead of the
+    /// list for as long as it stays connected and nothing the list ranks
+    /// higher connects; then the list decides again.
+    public var chosenOutputUID: String?
+    /// The panel's accent colour as "#RRGGBB". `nil` is the system's own.
+    public var accentColor: String?
+    /// Ask GitHub once a day whether there is a newer release.
+    public var checkForUpdates = true
 
     public init() {}
 
@@ -119,6 +128,9 @@ public struct RoutingState: Codable, Equatable, Sendable {
         levelMeters = try values.decodeIfPresent(Bool.self, forKey: .levelMeters) ?? false
         virtualMicIsSystemInput = try values.decodeIfPresent(Bool.self, forKey: .virtualMicIsSystemInput) ?? false
         deviceNames = try values.decodeIfPresent([String: String].self, forKey: .deviceNames) ?? [:]
+        chosenOutputUID = try values.decodeIfPresent(String.self, forKey: .chosenOutputUID)
+        accentColor = try values.decodeIfPresent(String.self, forKey: .accentColor)
+        checkForUpdates = try values.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? true
     }
 
     public func isEnabled(_ uid: String, input: Bool) -> Bool {
@@ -228,6 +240,45 @@ public struct RoutingState: Codable, Equatable, Sendable {
             changed = true
         }
         return changed
+    }
+
+    /// Outputs that were connected before, are not connected now, and can
+    /// be asked to connect: Bluetooth devices, which Core Audio names after
+    /// their address. Switched-off ones are left out.
+    public func connectableOutputs(connected: [String]) -> [DeviceInfo] {
+        let known = outputPriority + deviceNames.keys.sorted().filter { !outputPriority.contains($0) }
+        return known.compactMap { uid in
+            guard Self.isBluetoothOutput(uid), !connected.contains(uid), isEnabled(uid, input: false),
+                  let name = deviceName(uid)
+            else { return nil }
+            return DeviceInfo(uid: uid, name: name, kind: .bluetooth, outputChannels: 2)
+        }
+    }
+
+    /// `AA-BB-CC-DD-EE-FF:output`
+    static func isBluetoothOutput(_ uid: String) -> Bool {
+        let parts = uid.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[1] == "output" else { return false }
+        let bytes = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        return bytes.count == 6 && bytes.allSatisfy { $0.count == 2 && $0.allSatisfy(\.isHexDigit) }
+    }
+
+    /// Drops the output picked by hand once it no longer applies: it was
+    /// disconnected or switched off, or something the priority list ranks
+    /// higher has just connected (putting headphones in is a choice too).
+    /// `appeared` are the outputs that were not connected a moment ago.
+    /// Returns `true` if the choice was dropped.
+    @discardableResult
+    public mutating func reviewChosenOutput(connected: [String], appeared: Set<String>) -> Bool {
+        guard let chosen = chosenOutputUID else { return false }
+        let rank = outputPriority.firstIndex(of: chosen) ?? outputPriority.count
+        let outranked = appeared.contains { uid in
+            isEnabled(uid, input: false) && (outputPriority.firstIndex(of: uid) ?? outputPriority.count) < rank
+        }
+        guard !enforceDefaultOutput || !connected.contains(chosen) || !isEnabled(chosen, input: false) || outranked
+        else { return false }
+        chosenOutputUID = nil
+        return true
     }
 
     /// Appends devices seen for the first time to the end of the priority

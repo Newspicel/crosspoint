@@ -176,8 +176,11 @@ enum Snapshot {
     }
 
     static func render(to url: URL, settings: Bool, setupStep: SetupStep? = nil,
-                       columnControls: Bool = false, notice: Bool = false, lampTest: Bool = false, dark: Bool) {
+                       columnControls: Bool = false, notice: Bool = false, lampTest: Bool = false,
+                       accent: String? = nil, update: Bool = false, whole: Bool = false, dark: Bool) {
         let model = sampleModel(notice: notice)
+        if let accent { model.setAccentColor(accent) }
+        if update { model.updater.showSample() }
         let content = Group {
             if columnControls, let column = model.columns.first(where: \.isSystemDefault) {
                 DestinationControls(model: model, column: column)
@@ -188,8 +191,9 @@ enum Snapshot {
                     Text("Settings")
                         .font(.system(size: 13, weight: .semibold))
                         .padding(12)
-                    SettingsView(model: model)
+                    SettingsView(model: model, maxHeight: whole ? .infinity : 620)
                 }
+                .tint(model.accent)
             } else {
                 PanelRootView(model: model, close: {}, quit: {})
             }

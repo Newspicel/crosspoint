@@ -32,6 +32,8 @@
     <string>Crosspoint captures the sound of your apps so it can change their volume and send them to the outputs you choose.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Crosspoint reads the microphones you connect in the matrix so it can send them to outputs and virtual microphones.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Crosspoint connects the headphones you pick as output.</string>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License</string>
 </dict>

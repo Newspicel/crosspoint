@@ -25,6 +25,12 @@ connects them. Open source, Swift, native.
 - **Keeps the system default where you want it**: optional enforcement of the
   priority list as the macOS default input/output, so connecting AirPods no
   longer hijacks the mic.
+- **Pick the system output**: the output's name in the corner is a menu of
+  the connected outputs and of known Bluetooth headphones that are not
+  connected; those are asked to connect first (the one thing that needs
+  Bluetooth access, asked for on first use). With the priority list
+  enforced, a pick made by hand goes ahead of the list until that device
+  disconnects or one the list ranks higher connects.
 - **Switch devices off**: an output or microphone that is switched off is
   hidden, never used, never the system device, and the system default is moved away
   from it. Outputs and inputs are separate (keep the AirPods as speakers,
@@ -34,6 +40,11 @@ connects them. Open source, Swift, native.
 - **One stereo row per source.** Channel handling (stereo, mono, left only,
   right only) is a per-source option instead of separate L/R rows.
 - Runs in the menu bar, starts at login.
+- **Accent colour**: the system's, one of a few fixed ones, or any hue.
+- **Updates**: asks GitHub once a day for the latest release (nothing else
+  is sent) and shows a button in the panel. A release is installed in place
+  only if its app is signed by the same team as the running copy; otherwise
+  the button opens the release page.
 
 ## How it is built
 
@@ -132,6 +143,14 @@ Scripts/build-app.sh          # builds build/Crosspoint.app
 open build/Crosspoint.app
 Scripts/install-driver.sh     # optional, asks for the admin password
 ```
+
+## Tests and releases
+
+`Scripts/test.sh` runs everything; GitHub runs it on every push
+(`.github/workflows/tests.yml`, on the `xcode-27` image: the only hosted one
+with macOS 27). A tag `v1.2.3` runs `.github/workflows/release.yml`, which
+calls `Scripts/release.sh` and publishes `Crosspoint-1.2.3.zip` as a GitHub
+release, signed and notarised when the repository has the secrets for it.
 
 ## Not in scope now
 
