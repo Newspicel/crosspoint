@@ -200,6 +200,12 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             let volume = device.volume.map { "volume \(Int(($0 * 100).rounded())) %\(device.isMuted ? ", muted" : "")" }
                 ?? "no volume control"
             lines.append("  \(device.name) [\(device.kind.rawValue)] \(device.outputChannels) ch, \(Int(device.sampleRate)) Hz, \(volume)")
+            if device.kind == .bluetooth, let battery = Headphones.reportedBatteriesBlocking(forDeviceUIDs: [device.uid])[device.uid] {
+                let parts = [("left", battery.batteryLeft), ("right", battery.batteryRight),
+                             ("case", battery.batteryCase), ("battery", battery.batterySingle)]
+                    .compactMap { name, value in value.map { "\(name) \($0) %" } }
+                lines.append("    battery: " + parts.joined(separator: ", "))
+            }
         }
         lines.append("Inputs:")
         for device in devices.inputs {

@@ -106,6 +106,65 @@ public enum Headphones {
         return address
     }
 
+    /// Battery levels as the system's own Bluetooth report has them. This
+    /// is slower than asking the device object (it runs a system tool, about
+    /// a second), but it knows the charging case even when the case is
+    /// closed, which the device object does not report. Needs no permission.
+    public static func reportedBatteries(forDeviceUIDs uids: [String]) async -> [String: HeadphoneStatus] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: reportedBatteriesBlocking(forDeviceUIDs: uids))
+            }
+        }
+    }
+
+    /// The same, on the calling thread. Takes about half a second, however
+    /// many devices are asked for: the report is read once.
+    public static func reportedBatteriesBlocking(forDeviceUIDs uids: [String]) -> [String: HeadphoneStatus] {
+        let addresses = uids.compactMap { uid in address(fromDeviceUID: uid).map { (uid, $0) } }
+        guard !addresses.isEmpty else { return [:] }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        process.arguments = ["-json", "SPBluetoothDataType"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return [:] }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        var result: [String: HeadphoneStatus] = [:]
+        for (uid, address) in addresses {
+            result[uid] = parseReport(data, address: address.replacingOccurrences(of: "-", with: ":").uppercased())
+        }
+        return result
+    }
+
+    /// Finds one device in the system's Bluetooth report.
+    static func parseReport(_ data: Data, address: String) -> HeadphoneStatus? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sections = root["SPBluetoothDataType"] as? [[String: Any]]
+        else { return nil }
+        func percent(_ value: Any?) -> Int? {
+            guard let text = value as? String else { return nil }
+            let number = Int(text.filter(\.isNumber))
+            return number.flatMap { (1...100).contains($0) ? $0 : nil }
+        }
+        for section in sections {
+            for devices in (section["device_connected"] as? [[String: Any]]) ?? [] {
+                for case let info as [String: Any] in devices.values
+                where (info["device_address"] as? String)?.uppercased() == address {
+                    let status = HeadphoneStatus(
+                        batteryLeft: percent(info["device_batteryLevelLeft"]),
+                        batteryRight: percent(info["device_batteryLevelRight"]),
+                        batteryCase: percent(info["device_batteryLevelCase"]),
+                        batterySingle: percent(info["device_batteryLevelMain"] ?? info["device_batteryLevel"]))
+                    return status.isEmpty ? nil : status
+                }
+            }
+        }
+        return nil
+    }
+
     /// The first call makes macOS ask for Bluetooth access. Returns `nil`
     /// for anything that is not a connected Bluetooth device.
     public static func status(forDeviceUID uid: String) -> HeadphoneStatus? {

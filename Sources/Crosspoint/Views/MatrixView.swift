@@ -121,13 +121,26 @@ struct MatrixView: View {
                 ForEach(items) { item in
                     switch item {
                     case .section(let title):
-                        Text(title)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 8)
-                            .frame(height: Layout.sectionHeight, alignment: .bottomLeading)
-                            .padding(.bottom, 3)
-                            .frame(height: Layout.sectionHeight)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(title)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            // What macOS does to a microphone before Crosspoint
+                            // gets it applies to every input, so it sits on
+                            // their heading.
+                            if title == "Inputs", MicrophoneMode.isAvailable {
+                                Text("Mic mode")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                                MicModeMenu()
+                            }
+                        }
+                        .padding(.leading, 8)
+                        .padding(.trailing, 8)
+                        .frame(height: Layout.sectionHeight, alignment: .bottom)
+                        .padding(.bottom, 3)
+                        .frame(height: Layout.sectionHeight)
                     case .source(let row):
                         SourceRowView(model: model, row: row, highlighted: hover.row == row.id)
                     case .tab(let tab):
@@ -245,68 +258,64 @@ private struct WireShape: Shape {
 
 // MARK: - Corner
 
-/// The top-left corner: the panel's own controls, and where the two
-/// "Primary" endpoints currently point.
+/// The top-left corner: the panel's own controls, and the output the Mac is
+/// playing on with its volume. What the Mac records from is not repeated
+/// here; that is the microphone row marked "System input" right below.
 private struct Corner: View {
     @Bindable var model: AppModel
     var openSettings: () -> Void
 
     var body: some View {
-        let output = model.columns.first(where: \.isSystemDefault)
-        let input = model.inputRows.first(where: \.isSystemDefault)
+        let output = model.systemOutput
 
-        // One block at the bottom of the corner, right above the first row,
-        // so the space left over sits at the top where the names lean in.
         VStack(alignment: .leading, spacing: 0) {
-            Spacer(minLength: 6)
+            HStack(spacing: 2) {
+                ToolButton(symbol: model.isPinned ? "pin.fill" : "pin", active: model.isPinned,
+                           help: model.isPinned ? "Close when clicking elsewhere" : "Keep open") {
+                    model.isPinned.toggle()
+                }
+                ToolButton(symbol: "gearshape", help: "Settings", action: openSettings)
+            }
+            .padding(.top, 8)
+            .padding(.leading, 2)
 
-            HStack(alignment: .top, spacing: 6) {
-                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
-                    summaryRow("Plays on", value: output?.name ?? "No output", online: output != nil)
-                    summaryRow("Records from", value: input?.name ?? "No microphone", online: input != nil)
-                    if input != nil, MicrophoneMode.isAvailable {
-                        GridRow {
-                            Text("Mic mode")
-                                .font(.system(size: 11))
+            // The block sits in the middle of what is left, so the space the
+            // angled column names need is shared out above and below it.
+            Spacer(minLength: 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                // Same columns as the rows below: icon, name, and the mute
+                // button at the far right.
+                HStack(spacing: 9) {
+                    Image(systemName: output.map { AppModel.symbol(for: $0, input: false) } ?? "speaker.slash")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(output?.name ?? "No output")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .contentTransition(.opacity)
+                        HStack(spacing: 6) {
+                            Text(output == nil ? "Connect or switch on an output" : "System output")
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
-                            MicModeMenu()
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let output, let battery = model.battery(of: output) {
+                                BatteryLine(status: battery)
+                            }
                         }
                     }
                 }
-                .padding(.top, 5)
-                Spacer(minLength: 4)
-                HStack(spacing: 2) {
-                    ToolButton(symbol: model.isPinned ? "pin.fill" : "pin", active: model.isPinned,
-                               help: model.isPinned ? "Close when clicking elsewhere" : "Keep open") {
-                        model.isPinned.toggle()
-                    }
-                    ToolButton(symbol: "gearshape", help: "Settings", action: openSettings)
-                }
+                SystemVolume(model: model)
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 6)
-            .padding(.bottom, 4)
+            .padding(.horizontal, 8)
+            .animation(.gentle, value: output?.uid)
 
-            SystemVolume(model: model)
-                .padding(.leading, 4)
-                .padding(.trailing, 8)
-                .padding(.bottom, 6)
+            Spacer(minLength: 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func summaryRow(_ title: String, value: String, online: Bool) -> some View {
-        GridRow {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(online ? .primary : .secondary)
-                .lineLimit(1)
-                .contentTransition(.opacity)
-                .animation(.gentle, value: value)
-        }
     }
 }
 
@@ -325,18 +334,17 @@ private struct MicModeMenu: View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let current = MicrophoneMode.current(for: bundleID)
             Button { showMenu(current: current) } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2) {
                     Text(current?.title ?? "Standard")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 7, weight: .semibold))
                 }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(hovering ? Color.hoverFill : .clear))
-                .padding(.horizontal, -5)
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .padding(.horizontal, 4)
+                .background(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(hovering ? Color.hoverFill : Color.primary.opacity(0.05)))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -376,6 +384,39 @@ private final class ClosureMenuItem: NSMenuItem {
     @objc private func run() { handler() }
 }
 
+/// Battery of headphones: each earbud and the case, in one line.
+private struct BatteryLine: View {
+    var status: HeadphoneStatus
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let left = status.batteryLeft { item("L", left) }
+            if let right = status.batteryRight { item("R", right) }
+            if status.batteryLeft == nil, status.batteryRight == nil, let single = status.batterySingle {
+                item(nil, single)
+            }
+            if let charging = status.batteryCase { item("Case", charging) }
+        }
+        .font(.system(size: 10.5))
+        .monospacedDigit()
+        .lineLimit(1)
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+
+    private func item(_ label: String?, _ percent: Int) -> some View {
+        HStack(spacing: 3) {
+            if let label {
+                Text(label).foregroundStyle(.tertiary)
+            } else {
+                Image(systemName: "battery.75percent").foregroundStyle(.tertiary)
+            }
+            // Red only when it is about to matter.
+            Text("\(percent) %").foregroundStyle(percent <= 15 ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+        }
+    }
+}
+
 /// The Mac's own volume, the same one the volume keys and the headphones
 /// change. It moves here when they do.
 private struct SystemVolume: View {
@@ -383,24 +424,24 @@ private struct SystemVolume: View {
 
     var body: some View {
         if let device = model.systemOutput {
-            HStack(spacing: 6) {
-                MuteButton(muted: device.isMuted) { model.toggleDeviceMute(uid: device.uid) }
-                    .disabled(device.volume == nil)
+            HStack(spacing: 9) {
                 if let volume = device.volume {
                     VolumeSlider(value: volume,
                                  level: model.state.levelMeters ? model.meters.devices[device.uid] ?? 0 : nil,
                                  muted: device.isMuted, maximum: 1) {
                         model.setDeviceVolume($0, uid: device.uid)
                     }
-                    .frame(height: 28)
-                    .help("System volume, \(device.name)")
+                    .frame(height: 26)
+                    .help("System volume")
                 } else {
-                    Text("\(device.name) has no volume control")
+                    Text("This output has no volume control")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                 }
+                MuteButton(muted: device.isMuted) { model.toggleDeviceMute(uid: device.uid) }
+                    .disabled(device.volume == nil)
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("System volume")

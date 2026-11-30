@@ -74,6 +74,9 @@ final class AppModel {
     @ObservationIgnored private var panelVisible = false
     /// Headphone state shown in snapshots, where there is no Bluetooth.
     @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
+    /// Battery of the Bluetooth output the Mac plays on, by device UID.
+    private(set) var battery: [String: HeadphoneStatus] = [:]
+    @ObservationIgnored private var batteryTask: Task<Void, Never>?
 
     let meters = MeterStore()
 
@@ -135,7 +138,47 @@ final class AppModel {
             refreshPermissions()
             engine?.refresh()   // what is shown should be current the moment it opens
         }
+        updateBatteryPolling()
         updateMetering()
+    }
+
+    /// Battery of a device, for showing next to its name.
+    func battery(of device: DeviceInfo) -> HeadphoneStatus? {
+        guard device.kind == .bluetooth else { return nil }
+        return battery[device.uid] ?? sampleHeadphones
+    }
+
+    /// Battery in a few words, for a column that has no room for more: the
+    /// earbud that will run out first.
+    func batterySummary(of device: DeviceInfo) -> String? {
+        guard let status = battery(of: device) else { return nil }
+        let levels = [status.batteryLeft, status.batteryRight].compactMap { $0 }
+        guard let level = levels.min() ?? status.batterySingle else { return nil }
+        return "Battery \(level) %"
+    }
+
+    /// Reads the battery of the Bluetooth outputs: once when the app starts,
+    /// so the panel has it the first time it opens, then every half minute
+    /// while the panel is open. It comes from the system's own Bluetooth
+    /// report, which includes the charging case and needs no permission.
+    private func updateBatteryPolling() {
+        batteryTask?.cancel()
+        batteryTask = nil
+        guard engine != nil else { return }
+        let once = !panelVisible
+        batteryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let uids = self.environment.outputs.filter { $0.kind == .bluetooth }.map(\.uid)
+                if !uids.isEmpty {
+                    let read = await Headphones.reportedBatteries(forDeviceUIDs: uids)
+                    if Task.isCancelled { return }
+                    if read != self.battery { self.battery = read }
+                }
+                if once { return }
+                try? await Task.sleep(for: .seconds(uids.isEmpty ? 5 : 30))
+            }
+        }
     }
 
     /// Meters run only while someone can see them, and only if wanted: they
@@ -203,8 +246,16 @@ final class AppModel {
 
     private func environmentDidChange() {
         guard let engine else { return }
+        let bluetoothBefore = environment.outputs.filter { $0.kind == .bluetooth }.map(\.uid)
         environment = engine.environment
         apps = engine.apps
+        // Headphones that just connected: read their battery now, so it is
+        // there when the panel opens.
+        let bluetooth = environment.outputs.filter { $0.kind == .bluetooth }.map(\.uid)
+        if bluetooth != bluetoothBefore {
+            battery = battery.filter { bluetooth.contains($0.key) }
+            if !bluetooth.isEmpty { updateBatteryPolling() }
+        }
         var next = state
         // Virtual mics used to sit in the microphone list. A document from
         // then that had one on top meant "use it as the system input".
@@ -564,7 +615,7 @@ final class AppModel {
         for device in environment.outputs where !device.isCrosspointBus && state.isEnabled(device.uid, input: false) {
             let isDefault = device.uid == plan.primaryOutputUID
             columns.append(DestinationColumn(id: .device(device.uid), name: device.name,
-                                             subtitle: isDefault ? "System output" : nil,
+                                             subtitle: isDefault ? "System output" : batterySummary(of: device),
                                              symbol: Self.symbol(for: device, input: false),
                                              isOnline: true, deviceUID: device.uid, meterKey: device.uid,
                                              isSystemDefault: isDefault))

@@ -103,8 +103,9 @@ direction when you connect something.
   opens its volume. Devices that hold routes
   but are unplugged stay visible, dimmed, with dashed wires.
 - A pin's fill shows the level of that one connection (right-click to set).
-- The top-left corner holds pin and settings, the system volume, and says
-  where the system currently plays and records.
+- The top-left corner holds pin and settings, and the output the Mac plays
+  on: its name, its volume, and for Bluetooth headphones the battery of each
+  earbud and the case. The microphone mode sits on the Inputs heading.
 - Settings: launch at login, keeping the system default on the priority
   list, device priority (drag to reorder), driver, browsers, permissions.
 
