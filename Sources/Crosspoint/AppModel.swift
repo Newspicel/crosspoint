@@ -96,7 +96,7 @@ final class AppModel {
     @ObservationIgnored private var outputNotes = 0
     /// An output to make the system's as soon as it shows up, and how long
     /// to wait for it.
-    @ObservationIgnored private var awaitedOutput: (uid: String, until: Date)?
+    @ObservationIgnored private var awaitedOutput: (uid: String, name: String, until: Date)?
     @ObservationIgnored private var panelVisible = false
     /// Headphone state shown in snapshots, where there is no Bluetooth.
     @ObservationIgnored var sampleHeadphones: HeadphoneStatus?
@@ -353,6 +353,8 @@ final class AppModel {
         if let awaited = awaitedOutput {
             if connected.contains(awaited.uid) {
                 awaitedOutput = nil
+                connectingOutput = nil
+                say("\(awaited.name) connected", for: 3)
                 useAsSystemOutput(awaited.uid)
             } else if awaited.until < Date() {
                 awaitedOutput = nil
@@ -385,30 +387,40 @@ final class AppModel {
         }
     }
 
-    /// Asks headphones to connect and plays on them once they have.
+    /// Asks headphones to play for this Mac, connecting them first if they
+    /// are not, and makes them the system output once they are there.
     func connectOutput(_ device: DeviceInfo) {
         guard connectingOutput == nil else { return }
         connectingOutput = device.uid
-        awaitedOutput = (device.uid, Date().addingTimeInterval(40))
-        say("Connecting to \(device.name)…", for: 20)
+        // Core Audio lists the device a moment after it has been asked;
+        // `environmentDidChange` takes it from there. A device that is still
+        // missing after this long is not coming.
+        let deadline = Date().addingTimeInterval(40)
+        awaitedOutput = (device.uid, device.name, deadline)
+        say("Connecting to \(device.name)…", for: 40)
         Task { [weak self] in
             let outcome = await BluetoothConnect.connect(deviceUID: device.uid)
             guard let self else { return }
-            self.connectingOutput = nil
             switch outcome {
             case .connected:
-                // Core Audio lists it a moment later; `environmentDidChange`
-                // takes it from there.
-                self.say("\(device.name) connected", for: 3)
                 self.engine?.refresh()
+                try? await Task.sleep(for: .seconds(10))
+                // Still waiting for this very attempt: say so, instead of
+                // leaving the panel as if nothing had been asked.
+                guard self.awaitedOutput?.until == deadline else { return }
+                self.giveUpConnecting("\(device.name) did not switch to this Mac", for: 6)
             case .notAllowed:
-                self.awaitedOutput = nil
-                self.say("Allow Bluetooth for Crosspoint, then try again", for: 8)
+                self.giveUpConnecting("Allow Bluetooth for Crosspoint, then try again", for: 8)
             case .failed:
-                self.awaitedOutput = nil
-                self.say("\(device.name) did not answer", for: 6)
+                self.giveUpConnecting("\(device.name) did not answer", for: 6)
             }
         }
+    }
+
+    private func giveUpConnecting(_ note: String, for seconds: Double) {
+        awaitedOutput = nil
+        connectingOutput = nil
+        say(note, for: seconds)
     }
 
     private func say(_ note: String, for seconds: Double) {

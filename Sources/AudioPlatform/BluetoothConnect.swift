@@ -2,13 +2,16 @@ import CoreBluetooth
 import Foundation
 import IOBluetooth
 
-/// Asks Bluetooth headphones that are paired with this Mac, but not
-/// connected to it right now, to connect: what picking them in the system's
-/// own sound menu does.
+/// Asks Bluetooth headphones that are paired with this Mac, but do not play
+/// for it right now, to do so: what picking them in the system's own sound
+/// menu does.
 ///
-/// This is the one thing in Crosspoint that needs Bluetooth access. macOS
-/// asks for it the first time a device is connected from here, and never
-/// before: nothing in this file runs until then.
+/// There are two cases. AirPods that play for the iPhone are usually still
+/// connected to the Mac, and only have to be told to play for it; that needs
+/// no permission. Headphones that are really not connected are connected
+/// over Bluetooth first. That is the one thing in Crosspoint that needs
+/// Bluetooth access. macOS asks for it the first time it comes to that, and
+/// never before.
 public enum BluetoothConnect {
     public enum Outcome: Sendable {
         case connected
@@ -21,6 +24,7 @@ public enum BluetoothConnect {
     /// which carries its address.
     @MainActor
     public static func connect(deviceUID uid: String) async -> Outcome {
+        if Headphones.takeAudio(forDeviceUID: uid) { return .connected }
         guard let address = Headphones.address(fromDeviceUID: uid) else { return .failed }
         if CBCentralManager.authorization == .denied || CBCentralManager.authorization == .restricted {
             return .notAllowed
@@ -28,12 +32,28 @@ public enum BluetoothConnect {
         guard let device = IOBluetoothDevice(addressString: address) else {
             return CBCentralManager.authorization == .allowedAlways ? .failed : .notAllowed
         }
-        if device.isConnected() { return .connected }
+        if !device.isConnected() {
+            let attempt = Attempt(device: device)
+            guard await attempt.run() else {
+                return CBCentralManager.authorization == .allowedAlways ? .failed : .notAllowed
+            }
+        }
+        await takeAudioOncePublished(deviceUID: uid)
+        return .connected
+    }
 
-        let attempt = Attempt(device: device)
-        let succeeded = await attempt.run()
-        if succeeded { return .connected }
-        return CBCentralManager.authorization == .allowedAlways ? .failed : .notAllowed
+    /// Being connected is not yet playing here: AirPods that were playing
+    /// for the iPhone go back to it a few seconds after they connect, unless
+    /// they are told otherwise. Core Audio gets the device a moment after
+    /// Bluetooth has it, so this waits for that.
+    @MainActor
+    private static func takeAudioOncePublished(deviceUID uid: String) async {
+        var waited = 0
+        while !Headphones.isPublished(deviceUID: uid), waited < 40 {
+            try? await Task.sleep(for: .milliseconds(150))
+            waited += 1
+        }
+        Headphones.takeAudio(forDeviceUID: uid)
     }
 }
 

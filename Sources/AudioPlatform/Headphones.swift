@@ -41,14 +41,15 @@ public enum ListeningMode: UInt32, Sendable, CaseIterable {
 ///
 /// Neither has a documented interface. The listening mode is a property of
 /// the headphones' own Core Audio device (found by the pods-control
-/// project, github.com/raulgg/pods-control); the battery comes from the
-/// system's own Bluetooth report. Both are looked up at run time, so if a
-/// future macOS drops them the controls simply do not appear. Neither needs
-/// Bluetooth access.
+/// project, github.com/raulgg/pods-control), and so is which device they
+/// play for; the battery comes from the system's own Bluetooth report. All
+/// are looked up at run time, so if a future macOS drops them the controls
+/// simply do not appear. None needs Bluetooth access.
 public enum Headphones {
     // Core Audio properties of an Apple Bluetooth audio device.
     private static let modeSelector: AudioObjectPropertySelector = 0x6C73_746D      // 'lstm'
     private static let supportSelector: AudioObjectPropertySelector = 0x6C73_6D73   // 'lsms'
+    private static let ownerSelector: AudioObjectPropertySelector = 0x626F_6163     // 'boac'
 
     public struct NoiseControl: Equatable, Sendable {
         /// `nil` when the headphones report a value this app does not know.
@@ -84,6 +85,28 @@ public enum Headphones {
     public static func setListeningMode(_ mode: ListeningMode, forDeviceUID uid: String) {
         guard let device = AudioObjectID.device(forUID: uid), device.has(modeSelector) else { return }
         device.write(modeSelector, value: mode.rawValue)
+    }
+
+    /// AirPods and Beats stay connected to this Mac while they play for the
+    /// iPhone next to it. Core Audio keeps their device all the while, but
+    /// hides it: it is in no list and can only be found by its UID. Asking
+    /// Bluetooth to connect them does nothing then, because they are
+    /// connected. What the system's own sound menu does is tell the device
+    /// that this Mac is the one it plays for, and this is the same message:
+    /// the device shows up among the outputs a moment later.
+    ///
+    /// `false` when Core Audio has no such device (the headphones are really
+    /// not connected) or it cannot be handed over like this (ordinary
+    /// Bluetooth headphones, which are never hidden). Needs no permission.
+    @discardableResult
+    public static func takeAudio(forDeviceUID uid: String) -> Bool {
+        guard let device = AudioObjectID.device(forUID: uid), device.has(ownerSelector) else { return false }
+        return device.write(ownerSelector, value: UInt32(1)) == noErr
+    }
+
+    /// Whether Core Audio has the device, listed or hidden.
+    static func isPublished(deviceUID uid: String) -> Bool {
+        AudioObjectID.device(forUID: uid) != nil
     }
 
     /// Core Audio names a Bluetooth device after its address:
