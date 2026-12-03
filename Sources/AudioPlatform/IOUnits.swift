@@ -132,18 +132,20 @@ final class ProcessTap: @unchecked Sendable {
     let tapID: AudioObjectID
     let aggregateID: AudioObjectID
     private(set) var processes: [AudioObjectID]
-    private(set) var muted: Bool
+    private(set) var mute: CATapMuteBehavior
+    /// Device clocking the aggregate, if one was needed.
+    let clockUID: String?
     private let description: CATapDescription
 
     /// `clockUID` adds a real device to the aggregate as its clock. Without
     /// it the aggregate holds nothing but the tap, which keeps it independent
     /// of any output staying connected.
-    init?(name: String, processes: [AudioObjectID], muted: Bool, clockUID: String?) {
+    init?(name: String, processes: [AudioObjectID], mute: CATapMuteBehavior, clockUID: String?) {
         let description = CATapDescription(stereoMixdownOfProcesses: processes)
         description.uuid = UUID()
         description.name = "Crosspoint: \(name)"
         description.isPrivate = true
-        description.muteBehavior = muted ? .mutedWhenTapped : .unmuted
+        description.muteBehavior = mute
 
         var tapID = AudioObjectID.unknown
         var status = AudioHardwareCreateProcessTap(description, &tapID)
@@ -178,20 +180,26 @@ final class ProcessTap: @unchecked Sendable {
         self.tapID = tapID
         self.aggregateID = aggregateID
         self.processes = processes
-        self.muted = muted
+        self.mute = mute
+        self.clockUID = clockUID
         self.description = description
+    }
+
+    /// The device that clocked this tap was unplugged; it has to be rebuilt.
+    var lostClock: Bool {
+        clockUID.map { AudioObjectID.device(forUID: $0) == nil } ?? false
     }
 
     /// Changes which processes are captured or whether they are silenced,
     /// without tearing the tap down.
-    func update(processes: [AudioObjectID], muted: Bool) -> Bool {
-        guard processes != self.processes || muted != self.muted else { return true }
+    func update(processes: [AudioObjectID], mute: CATapMuteBehavior) -> Bool {
+        guard processes != self.processes || mute != self.mute else { return true }
         description.processes = processes
-        description.muteBehavior = muted ? .mutedWhenTapped : .unmuted
+        description.muteBehavior = mute
         do {
             try AudioHardwareTap(id: tapID).setDescription(description)
             self.processes = processes
-            self.muted = muted
+            self.mute = mute
             return true
         } catch {
             log.error("Updating tap failed: \(error.localizedDescription, privacy: .public)")
@@ -217,18 +225,14 @@ final class CaptureUnit: @unchecked Sendable {
     let unit: IOUnit
     let tap: ProcessTap?
     let inputUID: String?
-    /// Device clocking the tap's aggregate, if one was needed.
-    let clockUID: String?
     private(set) var sampleRate: Double
     /// The device's buffer size the routes were cushioned for.
     private(set) var bufferFrames: UInt32
     var routes: [String: Route] = [:]
 
-    /// Captures an app.
-    init?(id: EndpointID, name: String, processes: [AudioObjectID], muted: Bool, clockUID: String?) {
-        guard let tap = ProcessTap(name: name, processes: processes, muted: muted, clockUID: clockUID),
-              let unit = IOUnit(deviceID: tap.aggregateID)
-        else { return nil }
+    /// Captures an app through its tap.
+    init?(id: EndpointID, tap: ProcessTap) {
+        guard let unit = IOUnit(deviceID: tap.aggregateID) else { return nil }
         let rate = unit.sampleRate
         guard rate > 0, let source = cp_source_create() else { return nil }
         cp_io_set_input_channels(unit.io, 0, 1)
@@ -238,7 +242,6 @@ final class CaptureUnit: @unchecked Sendable {
         self.source = source
         self.tap = tap
         self.unit = unit
-        self.clockUID = clockUID
         inputUID = nil
         sampleRate = rate
         bufferFrames = unit.bufferFrames
@@ -259,7 +262,6 @@ final class CaptureUnit: @unchecked Sendable {
         self.source = source
         self.tap = nil
         self.unit = unit
-        self.clockUID = nil
         self.inputUID = inputUID
         sampleRate = rate
         bufferFrames = unit.bufferFrames
@@ -274,9 +276,7 @@ final class CaptureUnit: @unchecked Sendable {
     }
 
     /// The device that clocked this tap was unplugged; it has to be rebuilt.
-    var lostClock: Bool {
-        clockUID.map { AudioObjectID.device(forUID: $0) == nil } ?? false
-    }
+    var lostClock: Bool { tap?.lostClock ?? false }
 
     /// IO cycles delivered so far.
     var cycles: UInt64 { cp_io_cycles(unit.io) }

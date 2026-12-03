@@ -35,6 +35,23 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private var plan = RoutingPlan()
     private var sinks: [String: SinkUnit] = [:]
     private var captures: [EndpointID: CaptureUnit] = [:]
+    /// Taps of managed apps that nothing captures right now: apps that are
+    /// quiet, and apps without a single pin. A running capture keeps Core
+    /// Audio busy on every cycle and the Mac from sleeping, so it only runs
+    /// while the app plays. An idle tap silences only an app without pins;
+    /// any other app plays through its own output for the moment until the
+    /// capture is back.
+    private var idleTaps: [EndpointID: ProcessTap] = [:]
+    /// When each managed app was last seen playing, for `idleGrace`.
+    private var lastPlaying: [EndpointID: DispatchTime] = [:]
+    private var graceCheckScheduled = false
+    /// How long a capture keeps running after its app went quiet, so a run
+    /// of short sounds does not stop and start it for each one.
+    private let idleGrace: DispatchTimeInterval = .seconds(15)
+    /// Core Audio does not report a process starting to play, so quiet apps
+    /// are looked at this often, and whenever an output starts running.
+    private var wakeTimer: DispatchSourceTimer?
+    private var runningListeners: [AudioObjectID: PropertyListener] = [:]
     private var metering = false
     private var meterTimer: DispatchSourceTimer?
     private var activityTimer: DispatchSourceTimer?
@@ -166,6 +183,10 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             activityTimer?.cancel()
             activityTimer = nil
             captures.removeAll()
+            idleTaps.removeAll()
+            wakeTimer?.cancel()
+            wakeTimer = nil
+            runningListeners.removeAll()
             sinks.removeAll()
             for id in locks.values { DeviceLock.release(id) }
             locks.removeAll()
@@ -188,7 +209,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             let taps = captures.values.filter { $0.tap != nil }
             lines.append("recording \(taps.count) app(s) through taps:")
             for capture in taps.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
-                let purpose = capture.tap?.muted == true ? "managed (its own output is silenced)" : "meter only"
+                let purpose = capture.tap?.mute != .unmuted ? "managed (its own output is silenced)" : "meter only"
                 lines.append("  \(capture.id.rawValue): \(purpose), \(capture.routes.count) route(s)")
                 lines += capture.routeReport.map { "    " + $0 }
             }
@@ -197,6 +218,10 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             for capture in inputs.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
                 lines.append("  \(capture.id.rawValue): \(capture.routes.count) route(s)")
                 lines += capture.routeReport.map { "    " + $0 }
+            }
+            if !idleTaps.isEmpty { lines.append("not capturing \(idleTaps.count) app(s) right now:") }
+            for (id, tap) in idleTaps.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+                lines.append("  \(id.rawValue): not captured, " + (tap.mute == .muted ? "muted (no pins)" : "quiet"))
             }
             lines.append("playing into \(sinks.count) output(s), holding \(locks.count) switched-off device(s)")
             lines.append("apps in the matrix: " + (currentApps.isEmpty ? "none"
@@ -263,6 +288,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         currentApps = processes.snapshot()
         watchProcesses()
         watchVolumes(of: devices.outputIDs)
+        watchRunning(devices.outputIDs)
 
         var environment = Environment()
         environment.outputs = devices.outputs
@@ -362,6 +388,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         // Drop anything whose device was replaced or changed its sample rate.
         for (key, sink) in sinks where !sink.isCurrent { removeSink(key) }
         for (id, capture) in captures where capture.lostClock { captures[id] = nil }
+        for (id, tap) in idleTaps where tap.lostClock { idleTaps[id] = nil }
         for (id, capture) in captures where !capture.isCurrent {
             if capture.tap != nil {
                 capture.refreshFormat()
@@ -371,17 +398,50 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
 
         var wanted: [EndpointID: SourcePlan] = [:]
+        // Managed apps with a tap but no capture running on it.
+        var idle: [EndpointID: (app: AudioApp, source: SourcePlan)] = [:]
+        let now = DispatchTime.now()
+        var graceEnds: DispatchTime?
         for source in plan.sources {
             switch source.kind {
             case .app:
                 guard canCapture, let app = appsByID[source.id], !app.objectIDs.isEmpty else { continue }
-                if source.managed || (metering && app.isPlaying) { wanted[source.id] = source }
+                if app.isPlaying { lastPlaying[source.id] = now }
+                let metered = metering && app.isPlaying
+                if !source.managed {
+                    if metered { wanted[source.id] = source }
+                } else if source.routes.isEmpty, !metered {
+                    // No pins: the tap alone silences it, nothing to carry.
+                    idle[source.id] = (app, source)
+                } else if app.isPlaying {
+                    wanted[source.id] = source
+                } else if captures[source.id] != nil, let last = lastPlaying[source.id], now < last + idleGrace {
+                    // Went quiet a moment ago: keep capturing for a while.
+                    graceEnds = min(graceEnds ?? .distantFuture, last + idleGrace)
+                    wanted[source.id] = source
+                } else {
+                    idle[source.id] = (app, source)
+                }
             case .input:
                 if source.managed, MicrophonePermission.status == .authorized { wanted[source.id] = source }
             }
         }
 
-        for id in captures.keys where wanted[id] == nil { captures[id] = nil }
+        lastPlaying = lastPlaying.filter { appsByID[$0.key] != nil }
+        if let graceEnds, !graceCheckScheduled {
+            graceCheckScheduled = true
+            queue.asyncAfter(deadline: graceEnds + .milliseconds(50)) { [self] in
+                graceCheckScheduled = false
+                reconcile()
+            }
+        }
+
+        for (id, capture) in captures where wanted[id] == nil {
+            // Keep the tap of a managed app, so it can come back quickly.
+            if idle[id] != nil, let tap = capture.tap { idleTaps[id] = tap }
+            captures[id] = nil
+        }
+        updateIdleTaps(idle, keeping: Set(wanted.keys))
 
         for (id, source) in wanted {
             guard let capture = ensureCapture(for: source, app: appsByID[id]) else { continue }
@@ -444,12 +504,81 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
+    /// Keeps a tap, and nothing running on it, for every managed app that
+    /// is not captured, and lets go of the rest. The tap of an app that is
+    /// about to be captured again (`keeping`) is left for the capture to take.
+    private func updateIdleTaps(_ idle: [EndpointID: (app: AudioApp, source: SourcePlan)],
+                                keeping: Set<EndpointID>) {
+        for id in idleTaps.keys where idle[id] == nil && !keeping.contains(id) { idleTaps[id] = nil }
+        for (id, entry) in idle where captures[id] == nil {
+            let mute = Self.mute(for: entry.source)
+            if let tap = idleTaps[id], tap.update(processes: entry.app.objectIDs, mute: mute) { continue }
+            idleTaps[id] = makeTap(name: entry.app.name, processes: entry.app.objectIDs, mute: mute)
+        }
+        updateWakeTimer()
+    }
+
+    /// An app without pins is always silent. Any other managed app is
+    /// silenced while its capture runs and plays on its own while it does not.
+    private static func mute(for source: SourcePlan) -> CATapMuteBehavior {
+        guard source.managed else { return .unmuted }
+        return source.routes.isEmpty ? .muted : .mutedWhenTapped
+    }
+
+    private func makeTap(name: String, processes: [AudioObjectID], mute: CATapMuteBehavior) -> ProcessTap? {
+        let clock = tapsNeedClock ? defaultOutputUID : nil
+        if tapsNeedClock, clock == nil { return nil }
+        return ProcessTap(name: name, processes: processes, mute: mute, clockUID: clock)
+    }
+
+    /// The process objects of quiet apps whose sound should be carried the
+    /// moment they play.
+    private var waitingProcesses: [AudioObjectID] {
+        idleTaps.values.filter { $0.mute == .mutedWhenTapped }.flatMap(\.processes)
+    }
+
+    /// Looks at the quiet apps ten times a second while there are any. Far
+    /// cheaper than a running capture: a few property reads, no audio.
+    private func updateWakeTimer() {
+        if waitingProcesses.isEmpty {
+            wakeTimer?.cancel()
+            wakeTimer = nil
+            return
+        }
+        guard wakeTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in self?.wakeIfPlaying() }
+        timer.resume()
+        wakeTimer = timer
+    }
+
+    private func wakeIfPlaying() {
+        guard !stopped else { return }
+        let playing = waitingProcesses.contains {
+            $0.read(kAudioProcessPropertyIsRunningOutput, default: UInt32(0)) != 0
+        }
+        if playing { refreshEnvironment() }
+    }
+
+    /// An output that starts running is the earliest sign that a quiet app
+    /// plays. Unlike the processes' own, this notification does arrive.
+    private func watchRunning(_ devices: [AudioObjectID]) {
+        let current = Set(devices)
+        runningListeners = runningListeners.filter { current.contains($0.key) }
+        for device in devices where runningListeners[device] == nil {
+            runningListeners[device] = PropertyListener(
+                object: device, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, queue: queue
+            ) { [weak self] in self?.wakeIfPlaying() }
+        }
+    }
+
     private func ensureCapture(for source: SourcePlan, app: AudioApp?) -> CaptureUnit? {
         if let existing = captures[source.id] {
             switch source.kind {
             case .app:
                 guard let app, let tap = existing.tap else { return existing }
-                if tap.update(processes: app.objectIDs, muted: source.managed) { return existing }
+                if tap.update(processes: app.objectIDs, mute: Self.mute(for: source)) { return existing }
                 captures[source.id] = nil   // could not be updated in place: rebuild below
             case .input:
                 if existing.inputUID == source.captureDeviceUID { return existing }
@@ -479,10 +608,12 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     }
 
     private func makeTapCapture(_ source: SourcePlan, _ app: AudioApp) -> CaptureUnit? {
-        let clock = tapsNeedClock ? defaultOutputUID : nil
-        if tapsNeedClock, clock == nil { return nil }
-        guard let capture = CaptureUnit(id: source.id, name: app.name, processes: app.objectIDs,
-                                        muted: source.managed, clockUID: clock),
+        // The tap a quiet app kept: quicker than a new one.
+        let mute = Self.mute(for: source)
+        var tap = idleTaps.removeValue(forKey: source.id)
+        if let idle = tap, !idle.update(processes: app.objectIDs, mute: mute) { tap = nil }
+        guard let tap = tap ?? makeTap(name: app.name, processes: app.objectIDs, mute: mute),
+              let capture = CaptureUnit(id: source.id, tap: tap),
               capture.start()
         else { return nil }
         return capture
@@ -497,6 +628,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             log.notice("Tap delivered no audio cycles, switching to clocked taps")
             tapsNeedClock = true
             for (id, unit) in captures where unit.tap != nil { captures[id] = nil }
+            idleTaps.removeAll()
             reconcile()
         }
     }
