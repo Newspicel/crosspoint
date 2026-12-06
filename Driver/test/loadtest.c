@@ -4,7 +4,9 @@
 // the built bundle through CFPlugIn exactly like the audio server does, hands it a stub host and
 // then exercises the whole driver interface: every property of every object (including hostile
 // arguments), the published device layout, the slot map, and simulated IO with several recording
-// clients that each have to hear their own slot.
+// clients that each have to hear their own slot. On the output side: the output device that exists
+// only while the Return has a client, its controls and latency, the app slots, and simulated IO with
+// several playing processes that each have to arrive on their own slot of the Return.
 //
 // Usage: loadtest <path to CrosspointDriver.driver>
 //
@@ -26,24 +28,50 @@
 //==================================================================================================
 
 enum {
-    kRoleCount           = 2,
+    kRoleCount           = 4,
     kRoleMic             = 0,
     kRoleFeed            = 1,
-    kDeviceCount         = kRoleCount,
+    kRoleOutput          = 2,
+    kRoleReturn          = 3,
+    kDeviceCount         = kRoleCount,  // while the output device is published
     kSlotCount           = 8,
     kMicChannels         = 2,
     kFeedChannels        = kSlotCount * kMicChannels,
+    kAppSlotCount        = 16,      // stereo slots of the Return; slot 0 is shared
+    kOutputChannels      = 2,
+    kReturnChannels      = kAppSlotCount * kOutputChannels,
+    kMaxChannels         = kReturnChannels,
     kMaxClients          = 64,      // Mic clients the driver tells apart
     kMaxMapPairs         = 64,      // pairs the slot map holds
     kZeroTimeStampPeriod = 16384,
     kOneSecond           = 48000,
-    kSlotMapSelector     = 'cpsl'
+    kRingFrames          = 65536,
+    kMaxPreroll          = 24000,   // how far back the Return reads when it starts late
+    kMaxLatency          = 96000,   // the largest latency the app may set
+    kSlotMapSelector     = 'cpsl',
+    kAppSlotsSelector    = 'cpam',
+    kLatencySelector     = 'cplt'
 };
 
-static const char* const kExpectedName[kRoleCount] = { "Crosspoint Mic", "Crosspoint Mic Feed" };
-static const char* const kExpectedUID[kRoleCount] = { "CrosspointMic:0", "CrosspointFeed:0" };
-static const char* const kExpectedModelUID[kRoleCount] = { "CrosspointMic", "CrosspointFeed" };
-static const UInt32 kExpectedChannels[kRoleCount] = { kMicChannels, kFeedChannels };
+// The controls of the output device.
+enum { kControlVolume = 0, kControlMute = 1, kControlCount = 2 };
+
+static const char* const kExpectedName[kRoleCount] = { "Crosspoint Mic", "Crosspoint Mic Feed", "Crosspoint", "Crosspoint Return" };
+static const char* const kExpectedUID[kRoleCount] = { "CrosspointMic:0", "CrosspointFeed:0", "CrosspointOutput:0", "CrosspointReturn:0" };
+static const char* const kExpectedModelUID[kRoleCount] = { "CrosspointMic", "CrosspointFeed", "CrosspointOutput", "CrosspointReturn" };
+static const UInt32 kExpectedChannels[kRoleCount] = { kMicChannels, kFeedChannels, kOutputChannels, kReturnChannels };
+
+// The devices with an input stream: the Mic and the Return. The others have an output stream.
+static Boolean IsInputRole(int role)
+{
+    return role == kRoleMic || role == kRoleReturn;
+}
+
+// The devices macOS shows: the Mic and the output device. The Feed and the Return are hidden.
+static Boolean IsVisibleRole(int role)
+{
+    return role == kRoleMic || role == kRoleOutput;
+}
 
 #define kFactoryFunctionName "CrosspointDriver_Create"
 #define kExpectedBundleID    "app.crosspoint.driver"
@@ -101,21 +129,37 @@ static void* Null(void)
     return gNull;
 }
 
-// The objects found by walking the driver.
+// The objects found by walking the driver. The output device's objects are found once it is
+// published.
 static AudioObjectID gDevice[kRoleCount];
 static AudioObjectID gStream[kRoleCount];
+static AudioObjectID gControl[kControlCount];
 
 //==================================================================================================
 // Stub host
 //
-// The only thing the driver has to tell the host is that the slot map changed. Every notification
-// is checked here; anything else the driver might call is counted as unexpected.
+// What the driver tells the host: that the slot map changed (synchronously, from the call that
+// changed it), that the app slots of the output device changed and that the device list changed
+// (both asynchronously, from a queue of the driver), that a control changed (synchronously), and
+// that it wants a configuration change for a new latency (asynchronously). Every call is checked
+// and counted here; anything else is counted as unexpected.
 //==================================================================================================
 
 static _Atomic int gNotifications = 0;          // well-formed slot map notifications
 static _Atomic int gBadNotifications = 0;       // PropertiesChanged calls for anything else
-static _Atomic int gOtherHostCalls = 0;         // storage and configuration change calls
+static _Atomic int gOtherHostCalls = 0;         // storage calls and malformed configuration change requests
 static _Atomic int gExpectedNotifications = 0;  // slot map changes the test has made
+
+static _Atomic int gAppSlotNotifications = 0;           // the app slots of the output device changed
+static _Atomic int gExpectedAppSlotNotifications = 0;
+static _Atomic int gDeviceListNotifications = 0;        // the plug-in's device list changed
+static _Atomic int gExpectedDeviceListNotifications = 0;
+static _Atomic int gVolumeNotifications = 0;            // the volume control changed
+static _Atomic int gExpectedVolumeNotifications = 0;
+static _Atomic int gMuteNotifications = 0;              // the mute control changed
+static _Atomic int gExpectedMuteNotifications = 0;
+static _Atomic int gConfigRequests = 0;                 // well-formed configuration change requests
+static _Atomic int gExpectedConfigRequests = 0;
 
 static OSStatus Host_PropertiesChanged(AudioServerPlugInHostRef host, AudioObjectID objectID, UInt32 count,
                                        const AudioObjectPropertyAddress* addresses);
@@ -143,11 +187,16 @@ static OSStatus Host_DeleteFromStorage(AudioServerPlugInHostRef host, CFStringRe
     return kAudioHardwareNoError;
 }
 
+// The only configuration change the driver may ask for is the output device taking on a new
+// latency. The request is only recorded: like the real host, the test performs the change later,
+// from a thread of its own.
+static const AudioServerPlugInHostInterface gHost;
 static OSStatus Host_RequestDeviceConfigurationChange(AudioServerPlugInHostRef host, AudioObjectID deviceID,
                                                       UInt64 action, void* info)
 {
-    (void)host; (void)deviceID; (void)action; (void)info;
-    atomic_fetch_add(&gOtherHostCalls, 1);
+    const Boolean ok = host == &gHost && deviceID != kAudioObjectUnknown && deviceID == gDevice[kRoleOutput]
+                    && action == 0 && info == NULL;
+    atomic_fetch_add(ok ? &gConfigRequests : &gOtherHostCalls, 1);
     return kAudioHardwareNoError;
 }
 
@@ -159,15 +208,75 @@ static const AudioServerPlugInHostInterface gHost = {
     .RequestDeviceConfigurationChange = Host_RequestDeviceConfigurationChange
 };
 
+static Boolean IsGlobalMain(const AudioObjectPropertyAddress* address, AudioObjectPropertySelector selector)
+{
+    return address->mSelector == selector && address->mScope == kAudioObjectPropertyScopeGlobal
+        && address->mElement == kAudioObjectPropertyElementMain;
+}
+
 static OSStatus Host_PropertiesChanged(AudioServerPlugInHostRef host, AudioObjectID objectID, UInt32 count,
                                        const AudioObjectPropertyAddress* addresses)
 {
-    const Boolean ok = host == &gHost && objectID == gDevice[kRoleFeed] && count == 1 && addresses != NULL
-                    && addresses[0].mSelector == kSlotMapSelector
-                    && addresses[0].mScope == kAudioObjectPropertyScopeGlobal
-                    && addresses[0].mElement == kAudioObjectPropertyElementMain;
-    atomic_fetch_add(ok ? &gNotifications : &gBadNotifications, 1);
+    _Atomic int* counter = &gBadNotifications;
+    if (host == &gHost && addresses != NULL && objectID != kAudioObjectUnknown) {
+        if (objectID == gDevice[kRoleFeed] && count == 1 && IsGlobalMain(&addresses[0], kSlotMapSelector)) {
+            counter = &gNotifications;
+        } else if (objectID == gDevice[kRoleOutput] && count == 1 && IsGlobalMain(&addresses[0], kAppSlotsSelector)) {
+            counter = &gAppSlotNotifications;
+        } else if (objectID == kAudioObjectPlugInObject && count == 2
+                   && IsGlobalMain(&addresses[0], kAudioPlugInPropertyDeviceList)
+                   && IsGlobalMain(&addresses[1], kAudioObjectPropertyOwnedObjects)) {
+            counter = &gDeviceListNotifications;
+        } else if (objectID == gControl[kControlVolume] && count == 2
+                   && IsGlobalMain(&addresses[0], kAudioLevelControlPropertyScalarValue)
+                   && IsGlobalMain(&addresses[1], kAudioLevelControlPropertyDecibelValue)) {
+            counter = &gVolumeNotifications;
+        } else if (objectID == gControl[kControlMute] && count == 1
+                   && IsGlobalMain(&addresses[0], kAudioBooleanControlPropertyValue)) {
+            counter = &gMuteNotifications;
+        }
+    }
+    atomic_fetch_add(counter, 1);
     return kAudioHardwareNoError;
+}
+
+// Some notifications come from a queue of the driver, a moment after the call that caused them.
+// Waits (bounded) until the counter has reached 'expected', then a little longer, so that a
+// surplus notification would arrive too. True if the counter is exactly 'expected'.
+static Boolean SettleCount(_Atomic int* counter, int expected)
+{
+    for (int i = 0; i < 3000 && atomic_load(counter) < expected; ++i) {
+        usleep(1000);
+    }
+    usleep(5000);
+    return atomic_load(counter) == expected;
+}
+
+// Adds 'added' to an expected count, waits for the notifications to arrive and requires exactly
+// as many as expected.
+static void ExpectAsync(_Atomic int* counter, _Atomic int* expectedCounter, int added, const char* kind, const char* what)
+{
+    const int expected = atomic_fetch_add(expectedCounter, added) + added;
+    const Boolean ok = SettleCount(counter, expected);
+    CHECK(ok, "%s: the host got %d %s notifications, expected %d", what, atomic_load(counter), kind, expected);
+    if (!ok) {
+        atomic_store(expectedCounter, atomic_load(counter));    // report each discrepancy once
+    }
+}
+
+static void ExpectAppSlotNotifications(int added, const char* what)
+{
+    ExpectAsync(&gAppSlotNotifications, &gExpectedAppSlotNotifications, added, "app slot", what);
+}
+
+static void ExpectDeviceListNotifications(int added, const char* what)
+{
+    ExpectAsync(&gDeviceListNotifications, &gExpectedDeviceListNotifications, added, "device list", what);
+}
+
+static void ExpectConfigRequests(int added, const char* what)
+{
+    ExpectAsync(&gConfigRequests, &gExpectedConfigRequests, added, "configuration change request", what);
 }
 
 //==================================================================================================
@@ -340,13 +449,15 @@ static Boolean LoadDriver(const char* bundlePath)
 // Property walk
 //==================================================================================================
 
-typedef enum { kKindPlugIn, kKindDevice, kKindStream } ObjectKind;
-typedef enum { kTypeData, kTypeString, kTypeDataObject, kTypeList } ValueType;
+typedef enum { kKindPlugIn, kKindDevice, kKindStream, kKindVolume, kKindMute } ObjectKind;
+typedef enum { kTypeData, kTypeString, kTypeDataObject, kTypeNumberObject, kTypeList } ValueType;
 typedef enum {
-    kScopesGlobal,      // global scope only (plug-in and stream objects)
-    kScopesDevice,      // global, input and output scope
-    kScopesStreamSide,  // only the scope of the side that has the stream
-    kScopesFeedGlobal   // only on the Feed device, global scope only
+    kScopesGlobal,          // global scope only (plug-in, stream and control objects)
+    kScopesDevice,          // global, input and output scope
+    kScopesStreamSide,      // only the scope of the side that has the stream
+    kScopesFeedGlobal,      // only on the Feed device, global scope only
+    kScopesOutputGlobal,    // only on the output device, global scope only
+    kScopesCustomGlobal     // only on the devices with custom properties (Feed, output), global scope only
 } ScopeRule;
 
 typedef struct {
@@ -409,7 +520,9 @@ static const ExpectedProperty kDeviceProperties[] = {
     { kAudioDevicePropertyPreferredChannelsForStereo, kTypeData, 2 * sizeof(UInt32), false },
     { kAudioDevicePropertyPreferredChannelLayout, kTypeData, 0, false },
     { kAudioObjectPropertyCustomPropertyInfoList, kTypeList, sizeof(AudioServerPlugInCustomPropertyInfo), false },
-    { kSlotMapSelector, kTypeDataObject, sizeof(CFPropertyListRef), true }
+    { kSlotMapSelector, kTypeDataObject, sizeof(CFPropertyListRef), true },
+    { kAppSlotsSelector, kTypeDataObject, sizeof(CFPropertyListRef), false },
+    { kLatencySelector, kTypeNumberObject, sizeof(CFPropertyListRef), true }
 };
 
 static const ExpectedProperty kStreamProperties[] = {
@@ -428,14 +541,45 @@ static const ExpectedProperty kStreamProperties[] = {
     { kAudioStreamPropertyAvailablePhysicalFormats, kTypeList, sizeof(AudioStreamRangedDescription), false }
 };
 
+// The conversion properties take their input value in the buffer they return the result in.
+static const ExpectedProperty kVolumeProperties[] = {
+    { kAudioObjectPropertyBaseClass, kTypeData, sizeof(AudioClassID), false },
+    { kAudioObjectPropertyClass, kTypeData, sizeof(AudioClassID), false },
+    { kAudioObjectPropertyOwner, kTypeData, sizeof(AudioObjectID), false },
+    { kAudioObjectPropertyOwnedObjects, kTypeList, sizeof(AudioObjectID), false },
+    { kAudioControlPropertyScope, kTypeData, sizeof(AudioObjectPropertyScope), false },
+    { kAudioControlPropertyElement, kTypeData, sizeof(AudioObjectPropertyElement), false },
+    { kAudioLevelControlPropertyScalarValue, kTypeData, sizeof(Float32), true },
+    { kAudioLevelControlPropertyDecibelValue, kTypeData, sizeof(Float32), true },
+    { kAudioLevelControlPropertyDecibelRange, kTypeData, sizeof(AudioValueRange), false },
+    { kAudioLevelControlPropertyConvertScalarToDecibels, kTypeData, sizeof(Float32), false },
+    { kAudioLevelControlPropertyConvertDecibelsToScalar, kTypeData, sizeof(Float32), false }
+};
+
+static const ExpectedProperty kMuteProperties[] = {
+    { kAudioObjectPropertyBaseClass, kTypeData, sizeof(AudioClassID), false },
+    { kAudioObjectPropertyClass, kTypeData, sizeof(AudioClassID), false },
+    { kAudioObjectPropertyOwner, kTypeData, sizeof(AudioObjectID), false },
+    { kAudioObjectPropertyOwnedObjects, kTypeList, sizeof(AudioObjectID), false },
+    { kAudioControlPropertyScope, kTypeData, sizeof(AudioObjectPropertyScope), false },
+    { kAudioControlPropertyElement, kTypeData, sizeof(AudioObjectPropertyElement), false },
+    { kAudioBooleanControlPropertyValue, kTypeData, sizeof(UInt32), true }
+};
+
 // Every selector the walk probes: everything the headers define for these classes, the driver's
-// custom property, the properties the HAL itself implements on top of a driver, and garbage.
+// custom properties, the properties the HAL itself implements on top of a driver, and garbage.
 static const AudioObjectPropertySelector kProbedSelectors[] = {
     kAudioObjectPropertyBaseClass, kAudioObjectPropertyClass, kAudioObjectPropertyOwner, kAudioObjectPropertyName,
     kAudioObjectPropertyModelName, kAudioObjectPropertyManufacturer, kAudioObjectPropertyElementName,
     kAudioObjectPropertyElementCategoryName, kAudioObjectPropertyElementNumberName, kAudioObjectPropertyOwnedObjects,
     kAudioObjectPropertyIdentify, kAudioObjectPropertySerialNumber, kAudioObjectPropertyFirmwareVersion,
-    kAudioObjectPropertyCustomPropertyInfoList, kSlotMapSelector,
+    kAudioObjectPropertyCustomPropertyInfoList, kSlotMapSelector, kAppSlotsSelector, kLatencySelector,
+    kAudioControlPropertyScope, kAudioControlPropertyElement, kAudioLevelControlPropertyScalarValue,
+    kAudioLevelControlPropertyDecibelValue, kAudioLevelControlPropertyDecibelRange,
+    kAudioLevelControlPropertyConvertScalarToDecibels, kAudioLevelControlPropertyConvertDecibelsToScalar,
+    kAudioBooleanControlPropertyValue, kAudioSelectorControlPropertyCurrentItem,
+    kAudioSelectorControlPropertyAvailableItems, kAudioStereoPanControlPropertyValue,
+    'volm', 'vold', 'mute',     // the device volume and mute the HAL implements on top of controls
     kAudioPlugInPropertyBundleID, kAudioPlugInPropertyDeviceList, kAudioPlugInPropertyTranslateUIDToDevice,
     kAudioPlugInPropertyBoxList, kAudioPlugInPropertyTranslateUIDToBox, kAudioPlugInPropertyClockDeviceList,
     kAudioPlugInPropertyTranslateUIDToClockDevice, kAudioPlugInPropertyResourceBundle,
@@ -454,7 +598,7 @@ static const AudioObjectPropertySelector kProbedSelectors[] = {
     kAudioStreamPropertyAvailableVirtualFormats, kAudioStreamPropertyPhysicalFormat,
     kAudioStreamPropertyAvailablePhysicalFormats,
     kAudioBoxPropertyBoxUID, kAudioBoxPropertyAcquired, kAudioEndPointDevicePropertyComposition,
-    'fsiz', 'fsz#', 'slay', 'hogr', 'volm', 'mute', 'cpsm', 'CPSL',
+    'fsiz', 'fsz#', 'slay', 'hogr', 'cpsm', 'CPSL', 'CPAM', 'cpms', 'Cplt',
     'zzzz', 0, 1, 0xFFFFFFFF, kAudioObjectPropertySelectorWildcard
 };
 
@@ -477,6 +621,12 @@ static const ExpectedProperty* FindExpected(ObjectKind kind, int role, const Aud
     } else if (kind == kKindStream) {
         table = kStreamProperties;
         count = COUNT(kStreamProperties);
+    } else if (kind == kKindVolume) {
+        table = kVolumeProperties;
+        count = COUNT(kVolumeProperties);
+    } else if (kind == kKindMute) {
+        table = kMuteProperties;
+        count = COUNT(kMuteProperties);
     }
     if (address->mElement != kAudioObjectPropertyElementMain) {
         return NULL;
@@ -487,14 +637,17 @@ static const ExpectedProperty* FindExpected(ObjectKind kind, int role, const Aud
         if (address->mSelector == kAudioDevicePropertyPreferredChannelsForStereo
             || address->mSelector == kAudioDevicePropertyPreferredChannelLayout) {
             rule = kScopesStreamSide;
-        } else if (address->mSelector == kAudioObjectPropertyCustomPropertyInfoList
-                   || address->mSelector == kSlotMapSelector) {
+        } else if (address->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
+            rule = kScopesCustomGlobal;
+        } else if (address->mSelector == kSlotMapSelector) {
             rule = kScopesFeedGlobal;
+        } else if (address->mSelector == kAppSlotsSelector || address->mSelector == kLatencySelector) {
+            rule = kScopesOutputGlobal;
         }
     }
     const AudioObjectPropertyScope scope = address->mScope;
     const AudioObjectPropertyScope streamSide =
-        (role == kRoleMic) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+        IsInputRole(role) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
     Boolean scopeOK = false;
     switch (rule) {
     case kScopesGlobal:
@@ -509,6 +662,12 @@ static const ExpectedProperty* FindExpected(ObjectKind kind, int role, const Aud
         break;
     case kScopesFeedGlobal:
         scopeOK = role == kRoleFeed && scope == kAudioObjectPropertyScopeGlobal;
+        break;
+    case kScopesOutputGlobal:
+        scopeOK = role == kRoleOutput && scope == kAudioObjectPropertyScopeGlobal;
+        break;
+    case kScopesCustomGlobal:
+        scopeOK = (role == kRoleFeed || role == kRoleOutput) && scope == kAudioObjectPropertyScopeGlobal;
         break;
     }
     if (!scopeOK) {
@@ -612,14 +771,22 @@ static Boolean ProbeProperty(AudioObjectID objectID, ObjectKind kind, int role, 
             CHECK(size == expectedSize, WHERE ": size is %u, expected %u", WHERE_ARGS, (unsigned)size, (unsigned)expectedSize);
         }
     }
-    const Boolean isObject = expected != NULL && (expected->type == kTypeString || expected->type == kTypeDataObject);
-    const CFTypeID objectType = (expected != NULL && expected->type == kTypeDataObject) ? CFDataGetTypeID() : CFStringGetTypeID();
+    const Boolean isObject = expected != NULL
+                          && (expected->type == kTypeString || expected->type == kTypeDataObject || expected->type == kTypeNumberObject);
+    CFTypeID objectType = CFStringGetTypeID();
+    if (expected != NULL && expected->type == kTypeDataObject) {
+        objectType = CFDataGetTypeID();
+    } else if (expected != NULL && expected->type == kTypeNumberObject) {
+        objectType = CFNumberGetTypeID();
+    }
     const Boolean isList = expected != NULL && expected->type == kTypeList;
 
     // Data with exactly the reported size, into an allocation of exactly that size (so that the
-    // address sanitizer sees any overrun), twice: the value has to be stable.
-    UInt8* first = malloc(size > 0 ? size : 1);
-    UInt8* second = malloc(size > 0 ? size : 1);
+    // address sanitizer sees any overrun), twice: the value has to be stable. The buffers start
+    // out zeroed, because the conversion properties of the volume control read their input from
+    // them.
+    UInt8* first = calloc(1, size > 0 ? size : 1);
+    UInt8* second = calloc(1, size > 0 ? size : 1);
     if (first == NULL || second == NULL) {
         abort();
     }
@@ -764,7 +931,7 @@ static void WalkObject(AudioObjectID objectID, ObjectKind kind, int role, const 
 // Calls with object IDs the driver does not own, and with a driver reference that is not ours.
 static void TestBadObjects(void)
 {
-    static const AudioObjectID kBadObjects[] = { kAudioObjectUnknown, 6, 7, 8, 9, 10, 100, 0x7FFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF };
+    static const AudioObjectID kBadObjects[] = { kAudioObjectUnknown, 12, 13, 14, 15, 16, 20, 100, 0x7FFFFFFF, 0xFFFFFFFE, 0xFFFFFFFF };
     const AudioObjectPropertyAddress address = Address(kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal);
     UInt32 value = 0x5A5A5A5A;
     UInt32 size = 0;
@@ -776,6 +943,9 @@ static void TestBadObjects(void)
         Boolean published = objectID == kAudioObjectPlugInObject;
         for (int role = 0; role < kRoleCount; ++role) {
             published = published || objectID == gDevice[role] || objectID == gStream[role];
+        }
+        for (int control = 0; control < kControlCount; ++control) {
+            published = published || objectID == gControl[control];
         }
         if (published) {
             continue;
@@ -816,6 +986,57 @@ static void TestBadObjects(void)
     // The plug-in and the streams are valid objects but not devices either.
     CHECK(DRV->StartIO(gDriver, kAudioObjectPlugInObject, 1) == kAudioHardwareBadDeviceError, "StartIO accepted the plug-in object");
     CHECK(DRV->StartIO(gDriver, gStream[kRoleMic], 1) == kAudioHardwareBadDeviceError, "StartIO accepted a stream object");
+
+    // Objects 1 to 11 are exactly the plug-in, the four devices, their streams and the two
+    // controls; every one of them is a real object, and the ones that are not devices refuse every
+    // device operation.
+    {
+        AudioObjectID real[1 + 2 * kRoleCount + kControlCount];
+        size_t realCount = 0;
+        real[realCount++] = kAudioObjectPlugInObject;
+        for (int role = 0; role < kRoleCount; ++role) {
+            real[realCount++] = gDevice[role];
+            real[realCount++] = gStream[role];
+        }
+        for (int control = 0; control < kControlCount; ++control) {
+            real[realCount++] = gControl[control];
+        }
+        for (AudioObjectID objectID = 1; objectID <= 11; ++objectID) {
+            Boolean listed = false;
+            Boolean isDevice = false;
+            for (size_t i = 0; i < realCount; ++i) {
+                listed = listed || real[i] == objectID;
+            }
+            for (int role = 0; role < kRoleCount; ++role) {
+                isDevice = isDevice || gDevice[role] == objectID;
+            }
+            CHECK(listed, "object %u is none of the published objects", (unsigned)objectID);
+            CHECK(DRV->HasProperty(gDriver, objectID, 0, &address), "object %u has no class", (unsigned)objectID);
+            if (isDevice) {
+                continue;
+            }
+            AudioServerPlugInClientInfo client = { 1, getpid(), true, NULL };
+            Float64 sampleTime = 0;
+            UInt64 hostTime = 0;
+            UInt64 seed = 0;
+            Boolean willDo = false;
+            Boolean inPlace = false;
+            Float32 samples[4 * kReturnChannels] = { 0 };
+            AudioServerPlugInIOCycleInfo cycle;
+            memset(&cycle, 0, sizeof(cycle));
+            CHECK(DRV->AddDeviceClient(gDriver, objectID, &client) == kAudioHardwareBadDeviceError, "AddDeviceClient accepted object %u", (unsigned)objectID);
+            CHECK(DRV->RemoveDeviceClient(gDriver, objectID, &client) == kAudioHardwareBadDeviceError, "RemoveDeviceClient accepted object %u", (unsigned)objectID);
+            CHECK(DRV->PerformDeviceConfigurationChange(gDriver, objectID, 0, NULL) == kAudioHardwareBadDeviceError, "PerformDeviceConfigurationChange accepted object %u", (unsigned)objectID);
+            CHECK(DRV->AbortDeviceConfigurationChange(gDriver, objectID, 0, NULL) == kAudioHardwareBadDeviceError, "AbortDeviceConfigurationChange accepted object %u", (unsigned)objectID);
+            CHECK(DRV->StartIO(gDriver, objectID, 1) == kAudioHardwareBadDeviceError, "StartIO accepted object %u", (unsigned)objectID);
+            CHECK(DRV->StopIO(gDriver, objectID, 1) == kAudioHardwareBadDeviceError, "StopIO accepted object %u", (unsigned)objectID);
+            CHECK(DRV->GetZeroTimeStamp(gDriver, objectID, 1, &sampleTime, &hostTime, &seed) == kAudioHardwareBadDeviceError, "GetZeroTimeStamp accepted object %u", (unsigned)objectID);
+            CHECK(DRV->WillDoIOOperation(gDriver, objectID, 1, kAudioServerPlugInIOOperationProcessOutput, &willDo, &inPlace) == kAudioHardwareBadDeviceError, "WillDoIOOperation accepted object %u", (unsigned)objectID);
+            CHECK(DRV->BeginIOOperation(gDriver, objectID, 1, kAudioServerPlugInIOOperationProcessOutput, 4, &cycle) == kAudioHardwareBadDeviceError, "BeginIOOperation accepted object %u", (unsigned)objectID);
+            CHECK(DRV->DoIOOperation(gDriver, objectID, objectID, 1, kAudioServerPlugInIOOperationProcessOutput, 4, &cycle, samples, NULL) == kAudioHardwareBadDeviceError, "DoIOOperation accepted object %u", (unsigned)objectID);
+            CHECK(DRV->EndIOOperation(gDriver, objectID, 1, kAudioServerPlugInIOOperationProcessOutput, 4, &cycle) == kAudioHardwareBadDeviceError, "EndIOOperation accepted object %u", (unsigned)objectID);
+        }
+    }
 
     // NULL property address.
     CHECK(!DRV->HasProperty(gDriver, kAudioObjectPlugInObject, 0, Null()), "HasProperty accepted a NULL address");
@@ -872,66 +1093,200 @@ static Boolean FormatsEqual(const AudioStreamBasicDescription* a, const AudioStr
         && a->mBitsPerChannel == b->mBitsPerChannel;
 }
 
-// Finds the two devices and their streams and sorts them into gDevice/gStream by UID.
-static Boolean DiscoverObjects(void)
+// Translates a UID with the plug-in's TranslateUIDToDevice property.
+static AudioObjectID TranslateUID(const char* text)
+{
+    const AudioObjectPropertyAddress translate = Address(kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal);
+    CFStringRef uid = CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8);
+    AudioObjectID translated = 0xDEADBEEF;
+    UInt32 used = 0;
+    const OSStatus status = DRV->GetPropertyData(gDriver, kAudioObjectPlugInObject, 0, &translate, sizeof(uid), &uid, sizeof(translated), &used, &translated);
+    CFRelease(uid);
+    CHECK(status == kAudioHardwareNoError && used == sizeof(translated), "translating the UID \"%s\" failed with %d", text, (int)status);
+    return translated;
+}
+
+// Requires the plug-in to list exactly the devices of the given roles, in this order, both as its
+// device list and as its owned objects, and finds the UID of each listed device. Returns the
+// number of devices listed.
+static UInt32 ExpectDeviceList(const int* roles, UInt32 roleCount, AudioObjectID* outDevices, const char* what)
 {
     AudioObjectID devices[16];
     AudioObjectID owned[16];
     const UInt32 deviceCount = GetObjectList(kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList,
                                              kAudioObjectPropertyScopeGlobal, 0, NULL, devices, 16);
-    CHECK(deviceCount == kDeviceCount, "the plug-in lists %u devices, expected %d", (unsigned)deviceCount, kDeviceCount);
+    CHECK(deviceCount == roleCount, "%s: the plug-in lists %u devices, expected %u", what, (unsigned)deviceCount, (unsigned)roleCount);
     const UInt32 ownedCount = GetObjectList(kAudioObjectPlugInObject, kAudioObjectPropertyOwnedObjects,
                                             kAudioObjectPropertyScopeGlobal, 0, NULL, owned, 16);
     CHECK(ownedCount == deviceCount && memcmp(devices, owned, deviceCount * sizeof(AudioObjectID)) == 0,
-          "the plug-in's owned objects differ from its device list");
-    if (deviceCount != kDeviceCount) {
-        return false;
-    }
-
-    int found = 0;
-    for (UInt32 i = 0; i < deviceCount; ++i) {
+          "%s: the plug-in's owned objects differ from its device list", what);
+    for (UInt32 i = 0; i < deviceCount && i < roleCount; ++i) {
         char uid[128] = "";
         CFStringRef string = NULL;
-        CHECK(devices[i] != kAudioObjectUnknown && devices[i] != kAudioObjectPlugInObject, "device ID %u is reserved", (unsigned)devices[i]);
-        if (!GetFixed(devices[i], kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, &string, sizeof(string))
-            || string == NULL) {
-            continue;
+        CHECK(devices[i] != kAudioObjectUnknown && devices[i] != kAudioObjectPlugInObject, "%s: device ID %u is reserved", what, (unsigned)devices[i]);
+        if (GetFixed(devices[i], kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal, &string, sizeof(string)) && string != NULL) {
+            CFStringGetCString(string, uid, sizeof(uid), kCFStringEncodingUTF8);
+            CFRelease(string);
         }
-        CFStringGetCString(string, uid, sizeof(uid), kCFStringEncodingUTF8);
-        CFRelease(string);
-        Boolean known = false;
-        for (int role = 0; role < kRoleCount; ++role) {
-            if (strcmp(uid, kExpectedUID[role]) == 0 && gDevice[role] == kAudioObjectUnknown) {
-                gDevice[role] = devices[i];
-                known = true;
-                ++found;
-            }
+        CHECK(strcmp(uid, kExpectedUID[roles[i]]) == 0, "%s: device %u of the list (ID %u) has the UID \"%s\", expected \"%s\"", what,
+              (unsigned)i, (unsigned)devices[i], uid, kExpectedUID[roles[i]]);
+        if (outDevices != NULL) {
+            outDevices[i] = devices[i];
         }
-        CHECK(known, "device %u has the unexpected or duplicate UID \"%s\"", (unsigned)devices[i], uid);
     }
-    CHECK(found == kDeviceCount, "found %d of the %d expected device UIDs", found, kDeviceCount);
-    if (found != kDeviceCount) {
+    return deviceCount;
+}
+
+// The device that a device lists as its single stream.
+static AudioObjectID FindStream(int role)
+{
+    AudioObjectID streams[4];
+    const UInt32 count = GetObjectList(gDevice[role], kAudioDevicePropertyStreams, kAudioObjectPropertyScopeGlobal, 0, NULL, streams, 4);
+    CHECK(count == 1, "device %s has %u streams, expected 1", kExpectedUID[role], (unsigned)count);
+    return (count == 1) ? streams[0] : kAudioObjectUnknown;
+}
+
+// Finds the devices and their streams and sorts them into gDevice/gStream by UID. Without a client
+// of the Return there is no output device: the plug-in offers the Mic, the Feed and the Return.
+static const int kUnpublishedRoles[] = { kRoleMic, kRoleFeed, kRoleReturn };
+static const int kPublishedRoles[] = { kRoleMic, kRoleFeed, kRoleOutput, kRoleReturn };
+
+static Boolean DiscoverObjects(void)
+{
+    AudioObjectID devices[COUNT(kUnpublishedRoles)];
+    const UInt32 deviceCount = ExpectDeviceList(kUnpublishedRoles, COUNT(kUnpublishedRoles), devices, "without a Return client");
+    if (deviceCount != COUNT(kUnpublishedRoles)) {
+        return false;
+    }
+    for (UInt32 i = 0; i < deviceCount; ++i) {
+        gDevice[kUnpublishedRoles[i]] = devices[i];
+    }
+    CHECK(TranslateUID(kExpectedUID[kRoleOutput]) == kAudioObjectUnknown, "the output device's UID translates to a device without a Return client");
+    for (size_t i = 0; i < COUNT(kUnpublishedRoles); ++i) {
+        const int role = kUnpublishedRoles[i];
+        if (gDevice[role] == kAudioObjectUnknown) {
+            return false;
+        }
+        CHECK(TranslateUID(kExpectedUID[role]) == gDevice[role], "the UID %s does not translate to its device", kExpectedUID[role]);
+        gStream[role] = FindStream(role);
+        if (gStream[role] == kAudioObjectUnknown) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The output device exists while the Return has a client: the app that carries its sound on.
+// Each change of the device list is announced. On return the Return has the client
+// kReturnClient, and the output device and its controls have been found.
+enum { kReturnClient = 12, kReturnClient2 = 13, kReturnClient3 = 14 };
+
+static OSStatus AddClient(int role, UInt32 clientID, pid_t pid);
+static OSStatus AddClientFrom(int role, UInt32 clientID, pid_t pid, CFStringRef bundleID);
+static OSStatus RemoveClient(int role, UInt32 clientID, pid_t pid);
+
+static void ExpectPublished(Boolean published, const char* what)
+{
+    if (published) {
+        ExpectDeviceList(kPublishedRoles, COUNT(kPublishedRoles), NULL, what);
+    } else {
+        ExpectDeviceList(kUnpublishedRoles, COUNT(kUnpublishedRoles), NULL, what);
+    }
+    const AudioObjectID expected = published ? gDevice[kRoleOutput] : kAudioObjectUnknown;
+    const AudioObjectID translated = TranslateUID(kExpectedUID[kRoleOutput]);
+    CHECK(translated == expected, "%s: the output device's UID translates to %u, expected %u", what, (unsigned)translated, (unsigned)expected);
+    if (gDevice[kRoleOutput] != kAudioObjectUnknown) {
+        ExpectUInt32(gDevice[kRoleOutput], kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, published ? 1 : 0, what);
+    }
+}
+
+static Boolean TestPublication(void)
+{
+    ExpectPublished(false, "before any Return client");
+    CHECK(DRV->AddDeviceClient(gDriver, gDevice[kRoleReturn], Null()) != kAudioHardwareNoError, "AddDeviceClient accepted NULL client info on the Return");
+    CHECK(DRV->RemoveDeviceClient(gDriver, gDevice[kRoleReturn], Null()) != kAudioHardwareNoError, "RemoveDeviceClient accepted NULL client info on the Return");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "removing a Return client that never came failed");
+    ExpectDeviceListNotifications(0, "a Return client that never came left");
+
+    // Every process is a client of every device: other apps, and processes without a bundle, do
+    // not publish the output device, and their leaving changes nothing either.
+    CHECK(AddClientFrom(kRoleReturn, kReturnClient2, getpid(), CFSTR("com.example.other")) == kAudioHardwareNoError, "adding another app's Return client failed");
+    CHECK(AddClientFrom(kRoleReturn, kReturnClient3, getpid(), NULL) == kAudioHardwareNoError, "adding a Return client without a bundle failed");
+    CHECK(AddClientFrom(kRoleReturn, kReturnClient3 + 1, getpid(), CFSTR("app.crosspoint.Crosspoint.helper")) == kAudioHardwareNoError, "adding a look-alike Return client failed");
+    ExpectDeviceListNotifications(0, "other processes became Return clients");
+    ExpectPublished(false, "with only other processes on the Return");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient2, getpid()) == kAudioHardwareNoError, "removing another app's Return client failed");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient3, getpid()) == kAudioHardwareNoError, "removing a Return client without a bundle failed");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient3 + 1, getpid()) == kAudioHardwareNoError, "removing a look-alike Return client failed");
+    ExpectDeviceListNotifications(0, "other processes left the Return");
+
+    // The first client publishes the output device.
+    CHECK(AddClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "adding the Return client failed");
+    ExpectDeviceListNotifications(1, "the first Return client");
+    AudioObjectID devices[COUNT(kPublishedRoles)];
+    const UInt32 deviceCount = ExpectDeviceList(kPublishedRoles, COUNT(kPublishedRoles), devices, "with a Return client");
+    if (deviceCount != COUNT(kPublishedRoles)) {
+        return false;
+    }
+    for (UInt32 i = 0; i < deviceCount; ++i) {
+        CHECK(kPublishedRoles[i] == kRoleOutput || gDevice[kPublishedRoles[i]] == devices[i], "the device %s changed its ID", kExpectedUID[kPublishedRoles[i]]);
+    }
+    gDevice[kRoleOutput] = devices[2];
+    gStream[kRoleOutput] = FindStream(kRoleOutput);
+    if (gDevice[kRoleOutput] == kAudioObjectUnknown || gStream[kRoleOutput] == kAudioObjectUnknown) {
         return false;
     }
 
-    for (int role = 0; role < kRoleCount; ++role) {
-        AudioObjectID streams[4];
-        const UInt32 count = GetObjectList(gDevice[role], kAudioDevicePropertyStreams,
-                                           kAudioObjectPropertyScopeGlobal, 0, NULL, streams, 4);
-        CHECK(count == 1, "device %s has %u streams, expected 1", kExpectedUID[role], (unsigned)count);
-        if (count != 1) {
-            return false;
-        }
-        gStream[role] = streams[0];
+    // Its controls: a volume and a mute control, in that order.
+    AudioObjectID controls[4];
+    const UInt32 controlCount = GetObjectList(gDevice[kRoleOutput], kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0, NULL, controls, 4);
+    CHECK(controlCount == kControlCount, "the output device has %u controls, expected %d", (unsigned)controlCount, kControlCount);
+    if (controlCount != kControlCount) {
+        return false;
     }
+    gControl[kControlVolume] = controls[0];
+    gControl[kControlMute] = controls[1];
+    ExpectUInt32(gControl[kControlVolume], kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, kAudioVolumeControlClassID, "the first control");
+    ExpectUInt32(gControl[kControlMute], kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, kAudioMuteControlClassID, "the second control");
+    ExpectPublished(true, "with a Return client");
 
-    // All five object IDs must be distinct.
-    const AudioObjectID all[] = { kAudioObjectPlugInObject, gDevice[kRoleMic], gStream[kRoleMic], gDevice[kRoleFeed], gStream[kRoleFeed] };
+    // All object IDs must be distinct.
+    const AudioObjectID all[] = { kAudioObjectPlugInObject, gDevice[kRoleMic], gStream[kRoleMic], gDevice[kRoleFeed], gStream[kRoleFeed],
+                                  gDevice[kRoleOutput], gStream[kRoleOutput], gDevice[kRoleReturn], gStream[kRoleReturn],
+                                  gControl[kControlVolume], gControl[kControlMute] };
     for (size_t i = 0; i < COUNT(all); ++i) {
         for (size_t j = i + 1; j < COUNT(all); ++j) {
             CHECK(all[i] != all[j], "object ID %u is used twice", (unsigned)all[i]);
         }
     }
+
+    // More clients, announced again, leaving in another order: published as long as one is left,
+    // and only the first arrival and the last departure change anything.
+    CHECK(AddClient(kRoleReturn, kReturnClient2, getpid()) == kAudioHardwareNoError, "adding a second Return client failed");
+    CHECK(AddClient(kRoleReturn, kReturnClient3, getpid() + 1) == kAudioHardwareNoError, "adding a third Return client failed");
+    CHECK(AddClient(kRoleReturn, kReturnClient2, getpid()) == kAudioHardwareNoError, "announcing the second Return client again failed");
+    ExpectDeviceListNotifications(0, "more Return clients");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "removing the first Return client failed");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "removing the first Return client twice failed");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient2, getpid()) == kAudioHardwareNoError, "removing the second Return client failed");
+    ExpectDeviceListNotifications(0, "Return clients left, one remains");
+    ExpectPublished(true, "one Return client left");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient3, getpid() + 1) == kAudioHardwareNoError, "removing the last Return client failed");
+    ExpectDeviceListNotifications(1, "the last Return client left");
+    ExpectPublished(false, "after the last Return client left");
+
+    // Clients of the other devices have nothing to do with it.
+    CHECK(AddClient(kRoleMic, kReturnClient, getpid()) == kAudioHardwareNoError && AddClient(kRoleFeed, kReturnClient, getpid()) == kAudioHardwareNoError
+          && AddClient(kRoleOutput, kReturnClient, getpid()) == kAudioHardwareNoError, "adding clients to the other devices failed");
+    ExpectDeviceListNotifications(0, "clients of the other devices");
+    ExpectPublished(false, "with clients of the other devices only");
+    CHECK(RemoveClient(kRoleMic, kReturnClient, getpid()) == kAudioHardwareNoError && RemoveClient(kRoleFeed, kReturnClient, getpid()) == kAudioHardwareNoError
+          && RemoveClient(kRoleOutput, kReturnClient, getpid()) == kAudioHardwareNoError, "removing clients of the other devices failed");
+
+    // Back for the rest of the test.
+    CHECK(AddClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "adding the Return client again failed");
+    ExpectDeviceListNotifications(1, "the Return client came back");
+    ExpectPublished(true, "the Return client came back");
     return true;
 }
 
@@ -960,6 +1315,8 @@ static void TestLayout(void)
 
     // UID translation. The devices of the previous driver generation are gone.
     const AudioObjectPropertyAddress translate = Address(kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal);
+    const int notificationsBefore[5] = { atomic_load(&gNotifications), atomic_load(&gAppSlotNotifications), atomic_load(&gDeviceListNotifications),
+                                         atomic_load(&gVolumeNotifications), atomic_load(&gMuteNotifications) };
     for (int role = 0; role < kRoleCount; ++role) {
         CFStringRef uid = CFStringCreateWithCString(NULL, kExpectedUID[role], kCFStringEncodingUTF8);
         AudioObjectID translated = 0xDEADBEEF;
@@ -970,7 +1327,8 @@ static void TestLayout(void)
         CFRelease(uid);
     }
     {
-        static const char* const kGoneUIDs[] = { "CrosspointMic:1", "CrosspointFeed:1", "CrosspointMic", "" };
+        static const char* const kGoneUIDs[] = { "CrosspointMic:1", "CrosspointFeed:1", "CrosspointMic", "", "CrosspointOutput:1",
+                                                 "CrosspointOutput", "CrosspointReturn:1", "Crosspoint", "crosspointoutput:0" };
         for (size_t i = 0; i < COUNT(kGoneUIDs); ++i) {
             CFStringRef uid = CFStringCreateWithCString(NULL, kGoneUIDs[i], kCFStringEncodingUTF8);
             AudioObjectID translated = 0xDEADBEEF;
@@ -985,10 +1343,14 @@ static void TestLayout(void)
         const AudioObjectID device = gDevice[role];
         const AudioObjectID stream = gStream[role];
         const char* what = kExpectedUID[role];
-        const Boolean isMic = role == kRoleMic;
+        const Boolean isInput = IsInputRole(role);
+        const Boolean isVisible = IsVisibleRole(role);
+        const Boolean isOutput = role == kRoleOutput;
         const AudioStreamBasicDescription expectedFormat = ExpectedFormat(role);
-        const AudioObjectPropertyScope ownScope = isMic ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
-        const AudioObjectPropertyScope otherScope = isMic ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
+        const AudioObjectPropertyScope ownScope = isInput ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+        const AudioObjectPropertyScope otherScope = isInput ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
+        // A device whose format has another channel count than this one's.
+        static const int kOtherRole[kRoleCount] = { kRoleFeed, kRoleMic, kRoleReturn, kRoleMic };
 
         // Identity.
         ExpectUInt32(device, kAudioObjectPropertyBaseClass, kAudioObjectPropertyScopeGlobal, kAudioObjectClassID, what);
@@ -1000,13 +1362,15 @@ static void TestLayout(void)
         ExpectString(device, kAudioDevicePropertyModelUID, kExpectedModelUID[role], what);
         ExpectUInt32(device, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioDeviceTransportTypeVirtual, what);
 
-        // Visibility and default-device eligibility.
-        ExpectUInt32(device, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, isMic ? 0 : 1, what);
-        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput, isMic ? 1 : 0, what);
-        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput, 0, what);
+        // Visibility and default-device eligibility: the Mic is a default input, the output device
+        // a default output and the output for alert sounds; the hidden devices are neither.
+        ExpectUInt32(device, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, isVisible ? 0 : 1, what);
+        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput, role == kRoleMic ? 1 : 0, what);
+        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput, isOutput ? 1 : 0, what);
+        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeGlobal, isVisible ? 1 : 0, what);
         ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeInput, 0, what);
-        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeOutput, 0, what);
-        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeGlobal, 0, what);
+        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeOutput, isOutput ? 1 : 0, what);
+        ExpectUInt32(device, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeGlobal, isOutput ? 1 : 0, what);
 
         // State and timing.
         ExpectUInt32(device, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, 1, what);
@@ -1017,6 +1381,7 @@ static void TestLayout(void)
         ExpectUInt32(device, kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, kZeroTimeStampPeriod, what);
         ExpectUInt32(device, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, 0, what);
         ExpectUInt32(device, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, 0, what);
+        ExpectUInt32(device, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeGlobal, 0, what);
         ExpectUInt32(device, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, 0, what);
         ExpectUInt32(device, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, 0, what);
 
@@ -1039,30 +1404,68 @@ static void TestLayout(void)
         // Streams, per scope.
         CHECK(GetObjectList(device, kAudioDevicePropertyStreams, ownScope, 0, NULL, list, 16) == 1 && list[0] == stream, "%s: stream list in its own scope", what);
         CHECK(GetObjectList(device, kAudioDevicePropertyStreams, otherScope, 0, NULL, list, 16) == 0, "%s: has streams in the opposite scope", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 1 && list[0] == stream, "%s: owned objects", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, otherScope, 0, NULL, list, 16) == 0, "%s: owns objects in the opposite scope", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(streamClass), &streamClass, list, 16) == 1, "%s: owned objects filtered by stream class", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(mixedClasses), mixedClasses, list, 16) == 1, "%s: owned objects filtered by control and stream class", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(controlClass), &controlClass, list, 16) == 0, "%s: owned objects filtered by control class", what);
-        CHECK(GetObjectList(device, kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 0, "%s: has controls", what);
+        if (!isOutput) {
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 1 && list[0] == stream, "%s: owned objects", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, ownScope, 0, NULL, list, 16) == 1 && list[0] == stream, "%s: owned objects in its own scope", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, otherScope, 0, NULL, list, 16) == 0, "%s: owns objects in the opposite scope", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(streamClass), &streamClass, list, 16) == 1, "%s: owned objects filtered by stream class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(mixedClasses), mixedClasses, list, 16) == 1, "%s: owned objects filtered by control and stream class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(controlClass), &controlClass, list, 16) == 0, "%s: owned objects filtered by control class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 0, "%s: has controls", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyControlList, ownScope, 0, NULL, list, 16) == 0, "%s: has controls in its own scope", what);
+        } else {
+            // The output device owns its stream and, on its output side, the volume and the mute
+            // control.
+            const AudioObjectID volume = gControl[kControlVolume];
+            const AudioObjectID mute = gControl[kControlMute];
+            static const AudioObjectPropertyScope kOwnScopes[2] = { kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput };
+            for (int s = 0; s < 2; ++s) {
+                CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kOwnScopes[s], 0, NULL, list, 16) == 3 && list[0] == stream
+                      && list[1] == volume && list[2] == mute, "%s: owned objects in scope %d", what, s);
+                CHECK(GetObjectList(device, kAudioObjectPropertyControlList, kOwnScopes[s], 0, NULL, list, 16) == 2 && list[0] == volume
+                      && list[1] == mute, "%s: control list in scope %d", what, s);
+            }
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, otherScope, 0, NULL, list, 16) == 0, "%s: owns objects in the opposite scope", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyControlList, otherScope, 0, NULL, list, 16) == 0, "%s: has controls in the opposite scope", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(streamClass), &streamClass, list, 16) == 1
+                  && list[0] == stream, "%s: owned objects filtered by stream class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(mixedClasses), mixedClasses, list, 16) == 3,
+                  "%s: owned objects filtered by control and stream class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(controlClass), &controlClass, list, 16) == 2
+                  && list[0] == volume && list[1] == mute, "%s: owned objects filtered by control class", what);
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(objectClass), &objectClass, list, 16) == 3,
+                  "%s: owned objects filtered by base class", what);
+            static const AudioClassID kVolumeChain[] = { kAudioVolumeControlClassID, kAudioLevelControlClassID };
+            static const AudioClassID kMuteChain[] = { kAudioMuteControlClassID, kAudioBooleanControlClassID };
+            for (size_t c = 0; c < COUNT(kVolumeChain); ++c) {
+                CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(AudioClassID), &kVolumeChain[c], list, 16) == 1
+                      && list[0] == volume, "%s: owned objects filtered by volume class %zu", what, c);
+                CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(AudioClassID), &kMuteChain[c], list, 16) == 1
+                      && list[0] == mute, "%s: owned objects filtered by mute class %zu", what, c);
+            }
+            const AudioClassID deviceOnly = kAudioDeviceClassID;
+            CHECK(GetObjectList(device, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, sizeof(deviceOnly), &deviceOnly, list, 16) == 0,
+                  "%s: owned objects filtered by device class", what);
+        }
         CHECK(GetObjectList(device, kAudioDevicePropertyRelatedDevices, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 1 && list[0] == device, "%s: related devices", what);
 
-        // Channels: stereo on the Mic, sixteen discrete channels on the Feed.
+        // Channels: stereo on the Mic and the output device, sixteen discrete channels on the Feed,
+        // thirty-two on the Return.
         UInt32 stereo[2] = { 0, 0 };
         if (GetFixed(device, kAudioDevicePropertyPreferredChannelsForStereo, ownScope, stereo, sizeof(stereo))) {
             CHECK(stereo[0] == 1 && stereo[1] == 2, "%s: preferred stereo channels are %u/%u", what, (unsigned)stereo[0], (unsigned)stereo[1]);
         }
-        UInt8 layoutBytes[offsetof(AudioChannelLayout, mChannelDescriptions) + kFeedChannels * sizeof(AudioChannelDescription)];
+        UInt8 layoutBytes[offsetof(AudioChannelLayout, mChannelDescriptions) + kMaxChannels * sizeof(AudioChannelDescription)];
         if (GetFixed(device, kAudioDevicePropertyPreferredChannelLayout, ownScope, layoutBytes, LayoutSize(role))) {
             AudioChannelLayout header;
-            AudioChannelDescription descriptions[kFeedChannels];
+            AudioChannelDescription descriptions[kMaxChannels];
             memcpy(&header, layoutBytes, offsetof(AudioChannelLayout, mChannelDescriptions));
             memcpy(descriptions, layoutBytes + offsetof(AudioChannelLayout, mChannelDescriptions), kExpectedChannels[role] * sizeof(AudioChannelDescription));
             CHECK(header.mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions && header.mNumberChannelDescriptions == kExpectedChannels[role],
                   "%s: the preferred channel layout does not describe %u channels", what, (unsigned)kExpectedChannels[role]);
             for (UInt32 channel = 0; channel < kExpectedChannels[role]; ++channel) {
-                const AudioChannelLabel expectedLabel = isMic ? (channel == 0 ? kAudioChannelLabel_Left : kAudioChannelLabel_Right)
-                                                              : kAudioChannelLabel_Discrete_0 + channel;
+                const AudioChannelLabel expectedLabel = (kExpectedChannels[role] == 2) ? (channel == 0 ? kAudioChannelLabel_Left : kAudioChannelLabel_Right)
+                                                                                      : kAudioChannelLabel_Discrete_0 + channel;
                 CHECK(descriptions[channel].mChannelLabel == expectedLabel, "%s: channel %u has label 0x%X, expected 0x%X", what,
                       (unsigned)channel, (unsigned)descriptions[channel].mChannelLabel, (unsigned)expectedLabel);
             }
@@ -1073,9 +1476,9 @@ static void TestLayout(void)
         ExpectUInt32(stream, kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal, kAudioStreamClassID, what);
         ExpectUInt32(stream, kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal, device, what);
         ExpectUInt32(stream, kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 1, what);
-        ExpectUInt32(stream, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal, isMic ? 1 : 0, what);
+        ExpectUInt32(stream, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal, isInput ? 1 : 0, what);
         ExpectUInt32(stream, kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal,
-                     isMic ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeLine, what);
+                     role == kRoleMic ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeLine, what);
         ExpectUInt32(stream, kAudioStreamPropertyStartingChannel, kAudioObjectPropertyScopeGlobal, 1, what);
         ExpectUInt32(stream, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal, 0, what);
         CHECK(GetObjectList(stream, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 0, "%s: the stream owns objects", what);
@@ -1111,7 +1514,7 @@ static void TestLayout(void)
             other.mBytesPerPacket = 4;
             CHECK(DRV->SetPropertyData(gDriver, stream, 0, &address, 0, NULL, sizeof(other), &other) == kAudioDeviceUnsupportedFormatError,
                   "%s: setting a mono format was not refused", what);
-            other = ExpectedFormat(isMic ? kRoleFeed : kRoleMic);
+            other = ExpectedFormat(kOtherRole[role]);
             CHECK(DRV->SetPropertyData(gDriver, stream, 0, &address, 0, NULL, sizeof(other), &other) == kAudioDeviceUnsupportedFormatError,
                   "%s: setting the other device's format was not refused", what);
             if (GetFixed(stream, kFormatSelectors[f], kAudioObjectPropertyScopeGlobal, &format, sizeof(format))) {
@@ -1131,7 +1534,24 @@ static void TestLayout(void)
             CHECK(rate == 48000.0, "%s: the sample rate changed after refused sets", what);
         }
     }
-    CHECK(atomic_load(&gNotifications) == 0 && atomic_load(&gBadNotifications) == 0, "the driver notified the host although nothing changed");
+    // The controls: what they are and where they belong.
+    for (int control = 0; control < kControlCount; ++control) {
+        const AudioObjectID object = gControl[control];
+        const char* what = (control == kControlVolume) ? "volume control" : "mute control";
+        ExpectUInt32(object, kAudioObjectPropertyBaseClass, kAudioObjectPropertyScopeGlobal,
+                     control == kControlVolume ? kAudioLevelControlClassID : kAudioBooleanControlClassID, what);
+        ExpectUInt32(object, kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal,
+                     control == kControlVolume ? kAudioVolumeControlClassID : kAudioMuteControlClassID, what);
+        ExpectUInt32(object, kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal, gDevice[kRoleOutput], what);
+        ExpectUInt32(object, kAudioControlPropertyScope, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, what);
+        ExpectUInt32(object, kAudioControlPropertyElement, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain, what);
+        CHECK(GetObjectList(object, kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0, NULL, list, 16) == 0, "%s owns objects", what);
+    }
+
+    CHECK(atomic_load(&gNotifications) == notificationsBefore[0] && atomic_load(&gAppSlotNotifications) == notificationsBefore[1]
+          && atomic_load(&gDeviceListNotifications) == notificationsBefore[2] && atomic_load(&gVolumeNotifications) == notificationsBefore[3]
+          && atomic_load(&gMuteNotifications) == notificationsBefore[4] && atomic_load(&gBadNotifications) == 0,
+          "the driver notified the host although nothing changed");
 }
 
 //==================================================================================================
@@ -1339,6 +1759,472 @@ static void TestSlotMapProperty(void)
 }
 
 //==================================================================================================
+// The output device's custom properties, its latency and its controls
+//==================================================================================================
+
+// Reads the app slots of the output device into 'outTriples' (room for 'maxTriples' triples
+// { process ID, slot, playing }). Returns the number of triples, or -1 if the property could not be
+// read as a CFData of whole triples.
+static int GetAppSlots(SInt32 (*outTriples)[3], int maxTriples)
+{
+    const AudioObjectPropertyAddress address = Address(kAppSlotsSelector, kAudioObjectPropertyScopeGlobal);
+    CFTypeRef value = NULL;
+    UInt32 used = 0;
+    int count = -1;
+    if (DRV->GetPropertyData(gDriver, gDevice[kRoleOutput], 0, &address, 0, NULL, sizeof(value), &used, &value) != kAudioHardwareNoError
+        || used != sizeof(value) || value == NULL) {
+        return -1;
+    }
+    if (CFGetTypeID(value) == CFDataGetTypeID()) {
+        const CFIndex length = CFDataGetLength((CFDataRef)value);
+        if (length % 12 == 0 && length <= maxTriples * 12) {
+            if (length > 0) {
+                memcpy(outTriples, CFDataGetBytePtr((CFDataRef)value), (size_t)length);
+            }
+            count = (int)(length / 12);
+        }
+    }
+    CFRelease(value);   // returned with a reference owned by the caller
+    return count;
+}
+
+// Orders triples as the driver lists them: the slots of their own in slot order, then the
+// processes on the shared slot 0 (in no particular order, so they are sorted by process ID).
+static int CompareTriples(const void* a, const void* b)
+{
+    const SInt32* x = a;
+    const SInt32* y = b;
+    const SInt64 xSlot = (x[1] == 0) ? INT32_MAX : x[1];
+    const SInt64 ySlot = (y[1] == 0) ? INT32_MAX : y[1];
+    if (xSlot != ySlot) {
+        return xSlot < ySlot ? -1 : 1;
+    }
+    if (x[0] != y[0]) {
+        return x[0] < y[0] ? -1 : 1;
+    }
+    return (x[2] > y[2]) - (x[2] < y[2]);
+}
+
+// Requires the app slots to be exactly the 'count' triples in 'expected' (in the order the driver
+// lists them; processes on slot 0 in any order).
+static void ExpectAppSlots(const SInt32* expected, int count, const char* what)
+{
+    enum { kMaxTriples = 300 };
+    SInt32 current[kMaxTriples][3];
+    SInt32 wanted[kMaxTriples][3];
+    const int currentCount = GetAppSlots(current, kMaxTriples);
+    CHECK(currentCount == count, "%s: the app slots list %d processes, expected %d", what, currentCount, count);
+    if (currentCount != count || count <= 0) {
+        return;
+    }
+    // The slots of their own come first and in slot order; the listing order of slot 0 is free.
+    Boolean ordered = true;
+    for (int i = 1; i < count; ++i) {
+        ordered = ordered && (current[i][1] == 0 || (current[i - 1][1] != 0 && current[i - 1][1] < current[i][1]));
+    }
+    CHECK(ordered, "%s: the app slots are not listed in slot order with the shared slot last", what);
+    memcpy(wanted, expected, (size_t)count * sizeof(wanted[0]));   // count triples of three SInt32
+    qsort(current, (size_t)count, sizeof(current[0]), CompareTriples);
+    qsort(wanted, (size_t)count, sizeof(wanted[0]), CompareTriples);
+    for (int i = 0; i < count; ++i) {
+        CHECK(memcmp(current[i], wanted[i], sizeof(current[i])) == 0, "%s: app slot entry %d is { %d, %d, %d }, expected { %d, %d, %d }", what, i,
+              (int)current[i][0], (int)current[i][1], (int)current[i][2], (int)wanted[i][0], (int)wanted[i][1], (int)wanted[i][2]);
+    }
+}
+
+static OSStatus SetLatencyValue(AudioObjectID object, AudioObjectPropertyScope scope, CFTypeRef value)
+{
+    const AudioObjectPropertyAddress address = Address(kLatencySelector, scope);
+    return DRV->SetPropertyData(gDriver, object, 0, &address, 0, NULL, sizeof(value), &value);
+}
+
+static OSStatus SetLatencyNumber(CFNumberType type, const void* number)
+{
+    CFNumberRef value = CFNumberCreate(NULL, type, number);
+    if (value == NULL) {
+        abort();
+    }
+    const OSStatus status = SetLatencyValue(gDevice[kRoleOutput], kAudioObjectPropertyScopeGlobal, value);
+    CFRelease(value);
+    return status;
+}
+
+// The latency the app asked for, as the custom property reports it; -1 if it cannot be read.
+static SInt64 GetLatencyValue(void)
+{
+    const AudioObjectPropertyAddress address = Address(kLatencySelector, kAudioObjectPropertyScopeGlobal);
+    CFTypeRef value = NULL;
+    UInt32 used = 0;
+    SInt64 frames = -1;
+    if (DRV->GetPropertyData(gDriver, gDevice[kRoleOutput], 0, &address, 0, NULL, sizeof(value), &used, &value) != kAudioHardwareNoError
+        || used != sizeof(value) || value == NULL) {
+        return -1;
+    }
+    if (CFGetTypeID(value) != CFNumberGetTypeID() || !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &frames)) {
+        frames = -1;
+    }
+    CFRelease(value);
+    return frames;
+}
+
+// Requires the output device to report 'frames' of latency on its output side (and in the global
+// scope), the app's value to be 'requested', and every other device to report none.
+static void ExpectLatency(UInt32 frames, SInt64 requested, const char* what)
+{
+    ExpectUInt32(gDevice[kRoleOutput], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, frames, what);
+    ExpectUInt32(gDevice[kRoleOutput], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeGlobal, frames, what);
+    ExpectUInt32(gDevice[kRoleOutput], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, 0, what);
+    const SInt64 value = GetLatencyValue();
+    CHECK(value == requested, "%s: the latency property is %lld, expected %lld", what, (long long)value, (long long)requested);
+    for (int role = 0; role < kRoleCount; ++role) {
+        if (role != kRoleOutput) {
+            ExpectUInt32(gDevice[role], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeGlobal, 0, what);
+            ExpectUInt32(gDevice[role], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, 0, what);
+            ExpectUInt32(gDevice[role], kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, 0, what);
+        }
+    }
+}
+
+static void TestOutputProperties(void)
+{
+    const AudioObjectID output = gDevice[kRoleOutput];
+    const AudioObjectPropertyAddress infoAddress = Address(kAudioObjectPropertyCustomPropertyInfoList, kAudioObjectPropertyScopeGlobal);
+    const AudioObjectPropertyAddress slotsAddress = Address(kAppSlotsSelector, kAudioObjectPropertyScopeGlobal);
+    const AudioObjectPropertyAddress latencyAddress = Address(kLatencySelector, kAudioObjectPropertyScopeGlobal);
+
+    // The output device announces its two custom properties: selector, a property list as value,
+    // no qualifier. Nobody else has them; the Mic and the Return have no custom properties at all.
+    {
+        AudioServerPlugInCustomPropertyInfo info[3];
+        UInt32 size = 0;
+        UInt32 used = 0;
+        memset(info, 0xFF, sizeof(info));
+        OSStatus status = DRV->GetPropertyDataSize(gDriver, output, 0, &infoAddress, 0, NULL, &size);
+        CHECK(status == kAudioHardwareNoError && size == 2 * sizeof(AudioServerPlugInCustomPropertyInfo), "output custom property list size is %u (status %d)", (unsigned)size, (int)status);
+        status = DRV->GetPropertyData(gDriver, output, 0, &infoAddress, 0, NULL, sizeof(info), &used, info);
+        CHECK(status == kAudioHardwareNoError && used == 2 * sizeof(AudioServerPlugInCustomPropertyInfo), "output custom property list get used %u (status %d)", (unsigned)used, (int)status);
+        CHECK(info[0].mSelector == kAppSlotsSelector && info[1].mSelector == kLatencySelector, "the output device's custom properties are 0x%08X and 0x%08X",
+              (unsigned)info[0].mSelector, (unsigned)info[1].mSelector);
+        for (int i = 0; i < 2; ++i) {
+            CHECK(info[i].mPropertyDataType == kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, "custom property %d's data type is 0x%08X", i, (unsigned)info[i].mPropertyDataType);
+            CHECK(info[i].mQualifierDataType == kAudioServerPlugInCustomPropertyDataTypeNone, "custom property %d's qualifier type is 0x%08X", i, (unsigned)info[i].mQualifierDataType);
+        }
+        CHECK(!DRV->HasProperty(gDriver, gDevice[kRoleReturn], 0, &infoAddress), "the Return announces custom properties");
+        const AudioObjectID others[] = { kAudioObjectPlugInObject, gDevice[kRoleMic], gDevice[kRoleFeed], gDevice[kRoleReturn], gStream[kRoleOutput],
+                                         gStream[kRoleReturn], gControl[kControlVolume], gControl[kControlMute] };
+        for (size_t i = 0; i < COUNT(others); ++i) {
+            CHECK(!DRV->HasProperty(gDriver, others[i], 0, &slotsAddress) && !DRV->HasProperty(gDriver, others[i], 0, &latencyAddress),
+                  "object %u has the app slots or the latency property", (unsigned)others[i]);
+        }
+    }
+
+    // The app slots: empty while nothing played, read-only.
+    {
+        UInt32 size = 0;
+        Boolean settable = true;
+        SInt32 triples[4][3];
+        CHECK(DRV->GetPropertyDataSize(gDriver, output, 0, &slotsAddress, 0, NULL, &size) == kAudioHardwareNoError && size == sizeof(CFPropertyListRef), "app slots size is %u", (unsigned)size);
+        CHECK(DRV->IsPropertySettable(gDriver, output, 0, &slotsAddress, &settable) == kAudioHardwareNoError && settable == false, "the app slots are settable");
+        CHECK(GetAppSlots(triples, 4) == 0, "the app slots are not empty before anything played");
+        CFDataRef empty = CFDataCreate(NULL, NULL, 0);
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &slotsAddress, 0, NULL, sizeof(empty), &empty) == kAudioHardwareIllegalOperationError, "setting the app slots was not refused");
+        CFRelease(empty);
+        CHECK(GetAppSlots(triples, 4) == 0, "the app slots changed after a refused set");
+    }
+
+    // The latency: what the app sets is reported at once, but the device takes it on only through
+    // a configuration change, which the driver asks the host for.
+    {
+        Boolean settable = false;
+        CHECK(DRV->IsPropertySettable(gDriver, output, 0, &latencyAddress, &settable) == kAudioHardwareNoError && settable == true, "the latency is not settable");
+        ExpectLatency(0, 0, "initial latency");
+        ExpectConfigRequests(0, "initial latency");
+
+        const SInt32 frames = 480;
+        CHECK(SetLatencyNumber(kCFNumberSInt32Type, &frames) == kAudioHardwareNoError, "setting a latency of 480 frames failed");
+        ExpectConfigRequests(1, "a latency of 480 frames");
+        ExpectLatency(0, 480, "a latency of 480 frames, before the configuration change");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing the latency change failed");
+        ExpectLatency(480, 480, "a latency of 480 frames");
+        CHECK(SetLatencyNumber(kCFNumberSInt32Type, &frames) == kAudioHardwareNoError, "setting the same latency again failed");
+        ExpectConfigRequests(0, "the same latency again");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing a configuration change without a new latency failed");
+        ExpectLatency(480, 480, "a configuration change without a new latency");
+        for (int role = 0; role < kRoleCount; ++role) {
+            CHECK(DRV->PerformDeviceConfigurationChange(gDriver, gDevice[role], 0, NULL) == kAudioHardwareNoError, "PerformDeviceConfigurationChange failed on %s", kExpectedUID[role]);
+        }
+        ExpectLatency(480, 480, "configuration changes on all devices");
+
+        // The largest latency there is, of another number type; an aborted change applies nothing.
+        const SInt64 largest = kMaxLatency;
+        CHECK(SetLatencyNumber(kCFNumberSInt64Type, &largest) == kAudioHardwareNoError, "setting the largest latency failed");
+        ExpectConfigRequests(1, "the largest latency");
+        CHECK(DRV->AbortDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "aborting the latency change failed");
+        ExpectLatency(480, kMaxLatency, "an aborted latency change");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing the latency change failed");
+        ExpectLatency(kMaxLatency, kMaxLatency, "the largest latency");
+
+        // Everything else is refused, changes nothing and asks for nothing.
+        const SInt64 badIntegers[] = { kMaxLatency + 1, -1, -480, INT32_MAX, (SInt64)INT32_MAX + 1, INT64_MAX, INT64_MIN, (SInt64)UINT32_MAX };
+        for (size_t i = 0; i < COUNT(badIntegers); ++i) {
+            const OSStatus status = SetLatencyNumber(kCFNumberSInt64Type, &badIntegers[i]);
+            CHECK(status == kAudioHardwareIllegalOperationError, "a latency of %lld returned %d", (long long)badIntegers[i], (int)status);
+        }
+        const double badDoubles[] = { 480.5, -0.5, (double)NAN, (double)INFINITY, 1.0e12 };
+        for (size_t i = 0; i < COUNT(badDoubles); ++i) {
+            const OSStatus status = SetLatencyNumber(kCFNumberDoubleType, &badDoubles[i]);
+            CHECK(status == kAudioHardwareIllegalOperationError, "a latency of %g returned %d", badDoubles[i], (int)status);
+        }
+        CFDataRef data = CFDataCreate(NULL, (const UInt8*)&frames, sizeof(frames));
+        const CFTypeRef notNumbers[] = { CFSTR("480"), kCFBooleanTrue, kCFNull, data };
+        for (size_t i = 0; i < COUNT(notNumbers); ++i) {
+            CHECK(SetLatencyValue(output, kAudioObjectPropertyScopeGlobal, notNumbers[i]) == kAudioHardwareIllegalOperationError, "a latency that is not a number (%zu) was not refused", i);
+        }
+        CHECK(SetLatencyValue(output, kAudioObjectPropertyScopeGlobal, NULL) == kAudioHardwareIllegalOperationError, "a NULL latency was not refused");
+        CFNumberRef good = CFNumberCreate(NULL, kCFNumberSInt32Type, &frames);
+        CFNumberRef two[2] = { good, good };
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &latencyAddress, 0, NULL, 4, two) == kAudioHardwareBadPropertySizeError, "half an object reference as latency was not refused");
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &latencyAddress, 0, NULL, sizeof(two), two) == kAudioHardwareBadPropertySizeError, "two object references as latency were not refused");
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &latencyAddress, 0, NULL, 0, two) == kAudioHardwareBadPropertySizeError, "no object reference as latency was not refused");
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &latencyAddress, 0, NULL, sizeof(good), Null()) == kAudioHardwareIllegalOperationError, "a NULL latency pointer was not refused");
+        CHECK(SetLatencyValue(output, kAudioObjectPropertyScopeOutput, good) == kAudioHardwareUnknownPropertyError, "the latency was set in the output scope");
+        CHECK(SetLatencyValue(output, kAudioObjectPropertyScopeInput, good) == kAudioHardwareUnknownPropertyError, "the latency was set in the input scope");
+        const AudioObjectPropertyAddress elementAddress = { kLatencySelector, kAudioObjectPropertyScopeGlobal, 1 };
+        CHECK(DRV->SetPropertyData(gDriver, output, 0, &elementAddress, 0, NULL, sizeof(good), &good) == kAudioHardwareUnknownPropertyError, "the latency was set on element 1");
+        const AudioObjectID others[] = { kAudioObjectPlugInObject, gDevice[kRoleMic], gDevice[kRoleFeed], gDevice[kRoleReturn], gStream[kRoleOutput], gControl[kControlVolume] };
+        for (size_t i = 0; i < COUNT(others); ++i) {
+            CHECK(SetLatencyValue(others[i], kAudioObjectPropertyScopeGlobal, good) == kAudioHardwareUnknownPropertyError, "the latency was set on object %u", (unsigned)others[i]);
+        }
+        CFRelease(good);
+        CFRelease(data);
+        ExpectConfigRequests(0, "refused latencies");
+        ExpectLatency(kMaxLatency, kMaxLatency, "after refused latencies");
+
+        // Back to none: the smallest number type, and a floating-point number with an integer value.
+        const SInt8 none = 0;
+        CHECK(SetLatencyNumber(kCFNumberSInt8Type, &none) == kAudioHardwareNoError, "setting no latency failed");
+        ExpectConfigRequests(1, "no latency");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing the latency change failed");
+        ExpectLatency(0, 0, "no latency");
+        const double wholeDouble = 960.0;
+        CHECK(SetLatencyNumber(kCFNumberDoubleType, &wholeDouble) == kAudioHardwareNoError, "setting a latency of 960.0 frames failed");
+        ExpectConfigRequests(1, "a latency of 960.0 frames");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing the latency change failed");
+        ExpectLatency(960, 960, "a latency of 960.0 frames");
+        CHECK(SetLatencyNumber(kCFNumberSInt8Type, &none) == kAudioHardwareNoError, "setting no latency failed");
+        ExpectConfigRequests(1, "no latency again");
+        CHECK(DRV->PerformDeviceConfigurationChange(gDriver, output, 0, NULL) == kAudioHardwareNoError, "performing the latency change failed");
+        ExpectLatency(0, 0, "no latency again");
+    }
+}
+
+static Float32 GetControlFloat(AudioObjectPropertySelector selector)
+{
+    Float32 value = NAN;
+    GetFixed(gControl[kControlVolume], selector, kAudioObjectPropertyScopeGlobal, &value, sizeof(value));
+    return value;
+}
+
+static OSStatus SetControlValue(int control, AudioObjectPropertySelector selector, const void* value, UInt32 size)
+{
+    const AudioObjectPropertyAddress address = Address(selector, kAudioObjectPropertyScopeGlobal);
+    return DRV->SetPropertyData(gDriver, gControl[control], 0, &address, 0, NULL, size, value);
+}
+
+// What the volume control is specified to compute.
+static Float32 ExpectedDecibels(Float32 scalar)
+{
+    if (!(scalar > 0.0f)) {
+        return -96.0f;
+    }
+    const Float32 decibels = 40.0f * log10f(scalar > 1.0f ? 1.0f : scalar);
+    return decibels < -96.0f ? -96.0f : decibels;
+}
+
+static Float32 ExpectedScalar(Float32 decibels)
+{
+    if (!(decibels > -96.0f)) {
+        return 0.0f;
+    }
+    return powf(10.0f, (decibels > 0.0f ? 0.0f : decibels) / 40.0f);
+}
+
+static Boolean Near(Float32 a, Float32 b, Float32 tolerance)
+{
+    return fabsf(a - b) <= tolerance;
+}
+
+// Requires the volume to be 'scalar' (and the matching decibels).
+static void ExpectVolume(Float32 scalar, const char* what)
+{
+    const Float32 current = GetControlFloat(kAudioLevelControlPropertyScalarValue);
+    const Float32 decibels = GetControlFloat(kAudioLevelControlPropertyDecibelValue);
+    CHECK(Near(current, scalar, 1.0e-6f), "%s: the volume is %g, expected %g", what, (double)current, (double)scalar);
+    CHECK(Near(decibels, ExpectedDecibels(scalar), 1.0e-3f), "%s: the volume is %g dB, expected %g dB", what, (double)decibels, (double)ExpectedDecibels(scalar));
+}
+
+// Sets the volume through 'selector' to 'value' and requires the result 'scalar' and exactly one
+// notification if that is a change.
+static void SetVolume(AudioObjectPropertySelector selector, Float32 value, Float32 scalar, const char* what)
+{
+    const Float32 before = GetControlFloat(kAudioLevelControlPropertyScalarValue);
+    const int notifications = atomic_load(&gVolumeNotifications);
+    const OSStatus status = SetControlValue(kControlVolume, selector, &value, sizeof(value));
+    CHECK(status == kAudioHardwareNoError, "%s: setting the volume to %g failed with %d", what, (double)value, (int)status);
+    const int expected = (before != GetControlFloat(kAudioLevelControlPropertyScalarValue)) ? 1 : 0;
+    CHECK(atomic_load(&gVolumeNotifications) - notifications == expected, "%s: %d volume notifications, expected %d", what,
+          atomic_load(&gVolumeNotifications) - notifications, expected);
+    atomic_fetch_add(&gExpectedVolumeNotifications, expected);
+    ExpectVolume(scalar, what);
+}
+
+static Float32 Convert(AudioObjectPropertySelector selector, Float32 input, OSStatus* outStatus)
+{
+    const AudioObjectPropertyAddress address = Address(selector, kAudioObjectPropertyScopeGlobal);
+    Float32 value = input;
+    UInt32 used = 0;
+    *outStatus = DRV->GetPropertyData(gDriver, gControl[kControlVolume], 0, &address, 0, NULL, sizeof(value), &used, &value);
+    if (*outStatus == kAudioHardwareNoError && used != sizeof(value)) {
+        *outStatus = kAudioHardwareUnspecifiedError;
+    }
+    return value;
+}
+
+static UInt32 GetMute(void)
+{
+    UInt32 value = 0xDEADBEEF;
+    GetFixed(gControl[kControlMute], kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, &value, sizeof(value));
+    return value;
+}
+
+static void SetMute(UInt32 value, UInt32 expected, Boolean changes, const char* what)
+{
+    const int notifications = atomic_load(&gMuteNotifications);
+    const OSStatus status = SetControlValue(kControlMute, kAudioBooleanControlPropertyValue, &value, sizeof(value));
+    CHECK(status == kAudioHardwareNoError, "%s: setting the mute to %u failed with %d", what, (unsigned)value, (int)status);
+    CHECK(atomic_load(&gMuteNotifications) - notifications == (changes ? 1 : 0), "%s: %d mute notifications, expected %d", what,
+          atomic_load(&gMuteNotifications) - notifications, changes ? 1 : 0);
+    atomic_fetch_add(&gExpectedMuteNotifications, changes ? 1 : 0);
+    CHECK(GetMute() == expected, "%s: the mute is %u, expected %u", what, (unsigned)GetMute(), (unsigned)expected);
+}
+
+// The volume and mute controls only keep their values (the app applies them elsewhere), but they
+// have to behave like any volume and mute control.
+static void TestControls(void)
+{
+    // The decibel range, and the initial state: full volume, not muted.
+    AudioValueRange range = { 1, 1 };
+    if (GetFixed(gControl[kControlVolume], kAudioLevelControlPropertyDecibelRange, kAudioObjectPropertyScopeGlobal, &range, sizeof(range))) {
+        CHECK(range.mMinimum == -96.0 && range.mMaximum == 0.0, "the decibel range is %g...%g", range.mMinimum, range.mMaximum);
+    }
+    ExpectVolume(1.0f, "initial volume");
+    CHECK(GetMute() == 0, "initially muted");
+
+    // Scalar values: kept as given within 0...1, clamped outside, NaN is silence.
+    SetVolume(kAudioLevelControlPropertyScalarValue, 0.5f, 0.5f, "half volume");
+    CHECK(Near(GetControlFloat(kAudioLevelControlPropertyDecibelValue), -12.0412f, 1.0e-3f), "half volume is not -12 dB");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 0.5f, 0.5f, "half volume again");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 0.25f, 0.25f, "a quarter");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.5f, 1.0f, "above full volume");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.0f, 1.0f, "full volume");
+    SetVolume(kAudioLevelControlPropertyScalarValue, -0.5f, 0.0f, "below silence");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 0.0f, 0.0f, "silence");
+    CHECK(GetControlFloat(kAudioLevelControlPropertyDecibelValue) == -96.0f, "silence is not -96 dB");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.0e-6f, 1.0e-6f, "almost silence");
+    CHECK(GetControlFloat(kAudioLevelControlPropertyDecibelValue) == -96.0f, "almost silence is not clamped to -96 dB");
+    SetVolume(kAudioLevelControlPropertyScalarValue, (Float32)NAN, 0.0f, "NaN");
+    SetVolume(kAudioLevelControlPropertyScalarValue, (Float32)INFINITY, 1.0f, "infinity");
+    SetVolume(kAudioLevelControlPropertyScalarValue, (Float32)-INFINITY, 0.0f, "minus infinity");
+
+    // Decibel values.
+    SetVolume(kAudioLevelControlPropertyDecibelValue, -6.0f, ExpectedScalar(-6.0f), "-6 dB");
+    CHECK(Near(GetControlFloat(kAudioLevelControlPropertyDecibelValue), -6.0f, 1.0e-3f), "-6 dB does not read back as -6 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, 0.0f, 1.0f, "0 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, -40.0f, ExpectedScalar(-40.0f), "-40 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, 10.0f, 1.0f, "+10 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, -96.0f, 0.0f, "-96 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, -95.0f, ExpectedScalar(-95.0f), "-95 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, -200.0f, 0.0f, "-200 dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, (Float32)NAN, 0.0f, "NaN dB");
+    SetVolume(kAudioLevelControlPropertyDecibelValue, (Float32)INFINITY, 1.0f, "infinite dB");
+
+    // Conversions: the value goes in the buffer and the result comes back in it. They change
+    // nothing.
+    const int volumeNotifications = atomic_load(&gVolumeNotifications);
+    static const Float32 kScalars[] = { 0.0f, 0.25f, 0.5f, 1.0f, 2.0f, -1.0f, 1.0e-6f, (Float32)NAN, (Float32)INFINITY };
+    for (size_t i = 0; i < COUNT(kScalars); ++i) {
+        OSStatus status;
+        const Float32 decibels = Convert(kAudioLevelControlPropertyConvertScalarToDecibels, kScalars[i], &status);
+        CHECK(status == kAudioHardwareNoError && Near(decibels, ExpectedDecibels(kScalars[i]), 1.0e-3f), "%g converts to %g dB (status %d), expected %g dB",
+              (double)kScalars[i], (double)decibels, (int)status, (double)ExpectedDecibels(kScalars[i]));
+    }
+    static const Float32 kDecibels[] = { 0.0f, -6.0f, -12.0f, -40.0f, -95.0f, -96.0f, -100.0f, 5.0f, (Float32)NAN, (Float32)-INFINITY };
+    for (size_t i = 0; i < COUNT(kDecibels); ++i) {
+        OSStatus status;
+        const Float32 scalar = Convert(kAudioLevelControlPropertyConvertDecibelsToScalar, kDecibels[i], &status);
+        CHECK(status == kAudioHardwareNoError && Near(scalar, ExpectedScalar(kDecibels[i]), 1.0e-6f), "%g dB converts to %g (status %d), expected %g",
+              (double)kDecibels[i], (double)scalar, (int)status, (double)ExpectedScalar(kDecibels[i]));
+    }
+    {
+        OSStatus status;
+        CHECK(Near(Convert(kAudioLevelControlPropertyConvertDecibelsToScalar, Convert(kAudioLevelControlPropertyConvertScalarToDecibels, 0.3f, &status), &status), 0.3f, 1.0e-5f),
+              "converting 0.3 to decibels and back does not give 0.3");
+        const AudioObjectPropertyAddress address = Address(kAudioLevelControlPropertyConvertScalarToDecibels, kAudioObjectPropertyScopeGlobal);
+        UInt8 small[2] = { 0, 0 };
+        UInt32 used = 0xDEADBEEF;
+        CHECK(DRV->GetPropertyData(gDriver, gControl[kControlVolume], 0, &address, 0, NULL, sizeof(small), &used, small) == kAudioHardwareBadPropertySizeError,
+              "a conversion with a two-byte value was not refused");
+    }
+    CHECK(atomic_load(&gVolumeNotifications) == volumeNotifications, "a conversion notified the host");
+    ExpectVolume(1.0f, "after the conversions");
+
+    // Refused volume values.
+    {
+        const Float64 wide = 0.5;
+        const UInt16 narrow = 1;
+        CHECK(SetControlValue(kControlVolume, kAudioLevelControlPropertyScalarValue, &wide, sizeof(wide)) == kAudioHardwareBadPropertySizeError, "a Float64 volume was not refused");
+        CHECK(SetControlValue(kControlVolume, kAudioLevelControlPropertyDecibelValue, &narrow, sizeof(narrow)) == kAudioHardwareBadPropertySizeError, "a two-byte volume was not refused");
+        CHECK(SetControlValue(kControlVolume, kAudioLevelControlPropertyScalarValue, Null(), sizeof(Float32)) == kAudioHardwareIllegalOperationError, "a NULL volume was not refused");
+        const Float32 half = 0.5f;
+        CHECK(SetControlValue(kControlVolume, kAudioLevelControlPropertyDecibelRange, &half, sizeof(half)) == kAudioHardwareIllegalOperationError, "the decibel range was set");
+        CHECK(SetControlValue(kControlVolume, kAudioLevelControlPropertyConvertScalarToDecibels, &half, sizeof(half)) == kAudioHardwareIllegalOperationError, "a conversion was set");
+        CHECK(SetControlValue(kControlVolume, kAudioBooleanControlPropertyValue, &half, sizeof(half)) == kAudioHardwareUnknownPropertyError, "the volume control took a mute value");
+        const AudioObjectPropertyAddress outputScope = { kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain };
+        CHECK(DRV->SetPropertyData(gDriver, gControl[kControlVolume], 0, &outputScope, 0, NULL, sizeof(half), &half) == kAudioHardwareUnknownPropertyError, "the volume was set in the output scope");
+        CHECK(atomic_load(&gVolumeNotifications) == volumeNotifications, "a refused volume notified the host");
+        ExpectVolume(1.0f, "after refused volumes");
+    }
+
+    // Mute: any non-zero value mutes; only changes are announced.
+    SetMute(1, 1, true, "mute");
+    SetMute(1, 1, false, "mute again");
+    SetMute(7, 1, false, "mute with 7");
+    SetMute(0, 0, true, "unmute");
+    SetMute(0xFFFFFFFF, 1, true, "mute with all bits");
+    SetMute(0, 0, true, "unmute again");
+    {
+        const int notifications = atomic_load(&gMuteNotifications);
+        const UInt16 narrow = 1;
+        const UInt64 wide = 1;
+        CHECK(SetControlValue(kControlMute, kAudioBooleanControlPropertyValue, &narrow, sizeof(narrow)) == kAudioHardwareBadPropertySizeError, "a two-byte mute was not refused");
+        CHECK(SetControlValue(kControlMute, kAudioBooleanControlPropertyValue, &wide, sizeof(wide)) == kAudioHardwareBadPropertySizeError, "an eight-byte mute was not refused");
+        CHECK(SetControlValue(kControlMute, kAudioBooleanControlPropertyValue, Null(), sizeof(UInt32)) == kAudioHardwareIllegalOperationError, "a NULL mute was not refused");
+        const Float32 half = 0.5f;
+        CHECK(SetControlValue(kControlMute, kAudioLevelControlPropertyScalarValue, &half, sizeof(half)) == kAudioHardwareUnknownPropertyError, "the mute control took a volume");
+        CHECK(atomic_load(&gMuteNotifications) == notifications, "a refused mute notified the host");
+        CHECK(GetMute() == 0, "a refused mute changed the mute");
+    }
+    // The two controls are independent.
+    SetMute(1, 1, true, "mute before a volume change");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 0.75f, 0.75f, "volume while muted");
+    CHECK(GetMute() == 1, "a volume change unmuted");
+    SetMute(0, 0, true, "unmute after a volume change");
+    ExpectVolume(0.75f, "the volume after unmuting");
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.0f, 1.0f, "full volume at the end");
+    CHECK(atomic_load(&gBadNotifications) == 0, "the driver sent %d malformed notifications", atomic_load(&gBadNotifications));
+}
+
+//==================================================================================================
 // IO simulation
 //==================================================================================================
 
@@ -1503,15 +2389,21 @@ static void ExpectSilence(UInt32 client, SInt64 firstFrame, UInt32 frames, const
     ExpectRead(client, 0, firstFrame, frames, 0, 0, what);
 }
 
+static OSStatus AddClientFrom(int role, UInt32 clientID, pid_t pid, CFStringRef bundleID)
+{
+    const AudioServerPlugInClientInfo info = { clientID, pid, true, bundleID };
+    return DRV->AddDeviceClient(gDriver, gDevice[role], &info);
+}
+
+// Clients are the app itself unless said otherwise: only it publishes the output device.
 static OSStatus AddClient(int role, UInt32 clientID, pid_t pid)
 {
-    const AudioServerPlugInClientInfo info = { clientID, pid, true, CFSTR("app.crosspoint.loadtest") };
-    return DRV->AddDeviceClient(gDriver, gDevice[role], &info);
+    return AddClientFrom(role, clientID, pid, CFSTR("app.crosspoint.Crosspoint"));
 }
 
 static OSStatus RemoveClient(int role, UInt32 clientID, pid_t pid)
 {
-    const AudioServerPlugInClientInfo info = { clientID, pid, true, CFSTR("app.crosspoint.loadtest") };
+    const AudioServerPlugInClientInfo info = { clientID, pid, true, CFSTR("app.crosspoint.Crosspoint") };
     return DRV->RemoveDeviceClient(gDriver, gDevice[role], &info);
 }
 
@@ -1559,8 +2451,14 @@ static void TestWillDoIO(void)
             Boolean willDo = 2;
             Boolean inPlace = 2;
             const UInt32 operation = kOperations[i];
-            const Boolean expected = (role == kRoleMic) ? operation == kAudioServerPlugInIOOperationReadInput
-                                                        : operation == kAudioServerPlugInIOOperationWriteMix;
+            // The readers only read; the Feed takes the finished mix; the output device takes every
+            // client's sound before the mix and closes the cycle with the mix.
+            Boolean expected = operation == kAudioServerPlugInIOOperationReadInput;
+            if (role == kRoleFeed) {
+                expected = operation == kAudioServerPlugInIOOperationWriteMix;
+            } else if (role == kRoleOutput) {
+                expected = operation == kAudioServerPlugInIOOperationProcessOutput || operation == kAudioServerPlugInIOOperationWriteMix;
+            }
             const OSStatus status = DRV->WillDoIOOperation(gDriver, gDevice[role], kClientA, operation, &willDo, &inPlace);
             CHECK(status == kAudioHardwareNoError && willDo == expected, "%s %s: WillDoIOOperation says %d (status %d), expected %d",
                   kExpectedUID[role], FourCC(operation, name), (int)willDo, (int)status, (int)expected);
@@ -1966,6 +2864,806 @@ static void TestClients(void)
     ExpectSignal(kClientA, 0, t, kCycleFrames, "client A after cleanup");
     ExpectSignal(kClientB, 5, t, kCycleFrames, "client B after cleanup");
     ExpectSilence(kClientC, t, kCycleFrames, "client C after cleanup");
+}
+
+//==================================================================================================
+// IO simulation: the output device and the Return
+//
+// Several processes play into the output device; the Return has to deliver each process's sound on
+// its own stereo slot, at the sample times it was played for, and nothing else. The signals are
+// those of the Mic test, one signal number per client; two clients of one process add up.
+//==================================================================================================
+
+enum {
+    kOutA1 = 51, kOutA2 = 52,   // two clients of process A
+    kOutB = 53,
+    kOutC = 54,
+    kOutNoPid = 55,             // announced without a process ID
+    kOutW = 56,                 // plays in the concurrency test
+    kOutUnknown = 59,           // never announced to the driver
+    kOutPidA = 6001, kOutPidB = 6002, kOutPidC = 6003, kOutPidW = 6004,
+    kSigA1 = 1, kSigA2 = 2, kSigB = 3, kSigC = 4, kSigUnknown = 5, kSigNoPid = 6, kSigW = 7,
+    // Processes that fill the slots: client kFillerClient + i of process kFillerPid + i plays
+    // signal kFillerSignal + i.
+    kFillers = 12, kFillerClient = 60, kFillerPid = 7001, kFillerSignal = 8,
+    // Processes that come when the slots are full.
+    kExtras = 6, kExtraClient = 80, kExtraPid = 8001, kExtraSignal = 20
+};
+
+#define SIG(n) (1u << (n))
+
+// A client of the output device and the signal it plays (0: silence).
+typedef struct {
+    UInt32  client;
+    int     signal;
+} Player;
+
+// What every slot of the Return carries: a bit mask of the signals that add up on it.
+typedef struct {
+    UInt32  slot[kAppSlotCount];
+} SlotMix;
+
+static Float32 MixValue(UInt32 mask, SInt64 frame, int channel)
+{
+    double sum = 0.0;
+    for (UInt32 bits = mask; bits != 0; bits &= bits - 1) {
+        sum += (double)Signal(__builtin_ctz(bits), frame, channel);
+    }
+    return (Float32)sum;
+}
+
+// One IO cycle of the output device for [t, t + frames): each player's ProcessOutput, then the
+// WriteMix. Neither may modify the host's buffers.
+static void OutputCycle(SInt64 t, UInt32 frames, const Player* players, int count)
+{
+    const size_t samples = (size_t)frames * kOutputChannels;
+    Float32* buffer = malloc(samples > 0 ? samples * sizeof(Float32) : 1);
+    Float32* copy = malloc(samples > 0 ? samples * sizeof(Float32) : 1);
+    if (buffer == NULL || copy == NULL) {
+        abort();
+    }
+    for (int p = 0; p < count; ++p) {
+        for (UInt32 i = 0; i < frames; ++i) {
+            for (int channel = 0; channel < kOutputChannels; ++channel) {
+                buffer[i * kOutputChannels + (UInt32)channel] = (players[p].signal != 0) ? Signal(players[p].signal, t + i, channel) : 0.0f;
+            }
+        }
+        memcpy(copy, buffer, samples * sizeof(Float32));
+        const OSStatus status = RunOperation(kRoleOutput, players[p].client, kAudioServerPlugInIOOperationProcessOutput, (Float64)t, buffer, frames);
+        CHECK(status == kAudioHardwareNoError, "client %u: ProcessOutput at %lld failed with %d", (unsigned)players[p].client, (long long)t, (int)status);
+        CHECK(memcmp(buffer, copy, samples * sizeof(Float32)) == 0, "client %u: ProcessOutput at %lld modified its buffer", (unsigned)players[p].client, (long long)t);
+    }
+    FillJunk(buffer, (UInt32)samples);
+    memcpy(copy, buffer, samples * sizeof(Float32));
+    const OSStatus status = RunOperation(kRoleOutput, kAudioServerPlugInHostClientID, kAudioServerPlugInIOOperationWriteMix, (Float64)t, buffer, frames);
+    CHECK(status == kAudioHardwareNoError, "output WriteMix at %lld failed with %d", (long long)t, (int)status);
+    CHECK(memcmp(buffer, copy, samples * sizeof(Float32)) == 0, "output WriteMix at %lld modified its buffer", (long long)t);
+    free(buffer);
+    free(copy);
+}
+
+// Reads all slots of the Return at 'sampleTime' into a fresh buffer (caller frees).
+static Float32* ReturnRead(Float64 sampleTime, UInt32 frames)
+{
+    const size_t samples = (size_t)frames * kReturnChannels;
+    Float32* buffer = malloc(samples > 0 ? samples * sizeof(Float32) : 1);
+    if (buffer == NULL) {
+        abort();
+    }
+    FillJunk(buffer, (UInt32)samples);
+    const OSStatus status = RunOperation(kRoleReturn, kReturnClient, kAudioServerPlugInIOOperationReadInput, sampleTime, buffer, frames);
+    CHECK(status == kAudioHardwareNoError, "Return ReadInput at %f failed with %d", sampleTime, (int)status);
+    return buffer;
+}
+
+// Reads the Return at 'readTime' and requires frames [from, to) of the result to be 'mix' as played
+// for the sample times from 'sourceTime' on, and every channel of all other frames to be silent.
+static void ExpectReturnRead(SInt64 readTime, SInt64 sourceTime, UInt32 frames, const SlotMix* mix, UInt32 from, UInt32 to, const char* what)
+{
+    Float32* buffer = ReturnRead((Float64)readTime, frames);
+    UInt32 wrong = 0;
+    UInt32 firstFrame = 0;
+    int firstSlot = 0;
+    Float32 firstValue = 0;
+    Float32 firstExpected = 0;
+    for (UInt32 i = 0; i < frames; ++i) {
+        Boolean frameWrong = false;
+        for (int slot = 0; slot < kAppSlotCount; ++slot) {
+            const UInt32 mask = (mix != NULL && i >= from && i < to) ? mix->slot[slot] : 0;
+            for (int channel = 0; channel < kOutputChannels; ++channel) {
+                const Float32 expected = MixValue(mask, sourceTime + i, channel);
+                const Float32 value = buffer[i * kReturnChannels + (UInt32)(slot * kOutputChannels + channel)];
+                if (value != expected && !frameWrong) {
+                    frameWrong = true;
+                    if (wrong == 0) {
+                        firstFrame = i;
+                        firstSlot = slot;
+                        firstValue = value;
+                        firstExpected = expected;
+                    }
+                }
+            }
+        }
+        wrong += frameWrong ? 1 : 0;
+    }
+    CHECK(wrong == 0, "%s: Return read at %lld: %u of %u frames are wrong (first: frame %u, slot %d is %.0f, expected %.0f)", what,
+          (long long)readTime, (unsigned)wrong, (unsigned)frames, (unsigned)firstFrame, firstSlot, (double)firstValue, (double)firstExpected);
+    free(buffer);
+}
+
+static void ExpectReturn(SInt64 t, UInt32 frames, const SlotMix* mix, const char* what)
+{
+    ExpectReturnRead(t, t, frames, mix, 0, frames, what);
+}
+
+static void ExpectReturnSilence(SInt64 t, UInt32 frames, const char* what)
+{
+    ExpectReturnRead(t, t, frames, NULL, 0, 0, what);
+}
+
+// The test's own account of the app slots: which process each slot belongs to, whether it plays,
+// and which processes play on the shared slot 0.
+typedef struct {
+    SInt32  pid[kAppSlotCount];
+    SInt32  playing[kAppSlotCount];
+    SInt32  shared[16];
+    int     sharedCount;
+} SlotModel;
+
+static void ExpectModel(const SlotModel* model, const char* what)
+{
+    SInt32 triples[(kAppSlotCount + 16) * 3];
+    int count = 0;
+    for (int slot = 1; slot < kAppSlotCount; ++slot) {
+        if (model->pid[slot] != 0) {
+            triples[3 * count] = model->pid[slot];
+            triples[3 * count + 1] = slot;
+            triples[3 * count + 2] = model->playing[slot];
+            ++count;
+        }
+    }
+    for (int i = 0; i < model->sharedCount; ++i) {
+        triples[3 * count] = model->shared[i];
+        triples[3 * count + 1] = 0;
+        triples[3 * count + 2] = 1;
+        ++count;
+    }
+    ExpectAppSlots(triples, count, what);
+}
+
+// StartIO/StopIO of a client of the output device, and the app slot notifications that it causes:
+// one for every client that starts or stops playing, none for clients the driver does not know.
+static void StartOutput(UInt32 client, int notifications, const char* what)
+{
+    const OSStatus status = DRV->StartIO(gDriver, gDevice[kRoleOutput], client);
+    CHECK(status == kAudioHardwareNoError, "%s: StartIO for client %u failed with %d", what, (unsigned)client, (int)status);
+    ExpectAppSlotNotifications(notifications, what);
+}
+
+static void StopOutput(UInt32 client, int notifications, const char* what)
+{
+    const OSStatus status = DRV->StopIO(gDriver, gDevice[kRoleOutput], client);
+    CHECK(status == kAudioHardwareNoError, "%s: StopIO for client %u failed with %d", what, (unsigned)client, (int)status);
+    ExpectAppSlotNotifications(notifications, what);
+}
+
+// Plays 'cycles' cycles from 't' on and requires the Return to deliver 'mix' for each, also when
+// it reads a few cycles behind. Returns the time after the last cycle.
+static SInt64 PlayAndExpect(SInt64 t, int cycles, const Player* players, int count, const SlotMix* mix, const char* what)
+{
+    Player rotated[64];
+    for (int cycle = 0; cycle < cycles; ++cycle, t += kCycleFrames) {
+        // The host calls the clients in no particular order.
+        for (int p = 0; p < count; ++p) {
+            rotated[p] = players[(p + cycle) % count];
+        }
+        OutputCycle(t, kCycleFrames, rotated, count);
+        ExpectReturn(t, kCycleFrames, mix, what);
+        if (cycle >= 4) {
+            ExpectReturn(t - 4 * kCycleFrames, kCycleFrames, mix, what);
+            ExpectReturnRead(t - 3 * kCycleFrames - 7, t - 3 * kCycleFrames - 7, kCycleFrames, mix, 0, kCycleFrames, what);
+        }
+    }
+    return t;
+}
+
+// Clients, slots, routing, restarts and the slot table. Leaves the output pair running with A1,
+// A2, B, the unannounced client and the client without a process playing, and the model of the app
+// slots in 'model'.
+static SInt64 TestOutputRouting(SlotModel* model)
+{
+    SInt64 t = 0;
+    memset(model, 0, sizeof(*model));
+
+    // Clients are announced; nobody plays yet.
+    CHECK(AddClient(kRoleOutput, kOutA1, kOutPidA) == kAudioHardwareNoError && AddClient(kRoleOutput, kOutA2, kOutPidA) == kAudioHardwareNoError
+          && AddClient(kRoleOutput, kOutB, kOutPidB) == kAudioHardwareNoError && AddClient(kRoleOutput, kOutC, kOutPidC) == kAudioHardwareNoError
+          && AddClient(kRoleOutput, kOutNoPid, 0) == kAudioHardwareNoError, "announcing the output clients failed");
+    CHECK(DRV->AddDeviceClient(gDriver, gDevice[kRoleOutput], Null()) != kAudioHardwareNoError, "AddDeviceClient accepted NULL client info on the output device");
+    CHECK(DRV->RemoveDeviceClient(gDriver, gDevice[kRoleOutput], Null()) != kAudioHardwareNoError, "RemoveDeviceClient accepted NULL client info on the output device");
+    CHECK(RemoveClient(kRoleOutput, 31337, 1) == kAudioHardwareNoError, "removing an output client that never existed failed");
+    ExpectAppSlotNotifications(0, "output clients announced");
+    ExpectModel(model, "output clients announced, nobody plays");
+
+    // The output pair has a clock of its own, which the Return starts here.
+    CHECK(GetZero(kRoleReturn).status == kAudioHardwareNotRunningError && GetZero(kRoleOutput).status == kAudioHardwareNotRunningError,
+          "the output pair has a clock before IO started");
+    const ZeroTimeStamp micClock = GetZero(kRoleMic);
+    const UInt64 beforeStart = mach_absolute_time();
+    CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StartIO failed on the Return");
+    const UInt64 afterStart = mach_absolute_time();
+    CHECK(IsRunning(kRoleReturn) == 1 && IsRunning(kRoleOutput) == 0, "after starting the Return: running flags are %u/%u",
+          (unsigned)IsRunning(kRoleReturn), (unsigned)IsRunning(kRoleOutput));
+    const ZeroTimeStamp returnClock = GetZero(kRoleReturn);
+    CHECK(returnClock.status == kAudioHardwareNoError && returnClock.sampleTime == 0.0 && returnClock.hostTime >= beforeStart
+          && returnClock.hostTime <= afterStart, "the Return did not start a timeline of its own");
+    const ZeroTimeStamp micAfter = GetZero(kRoleMic);
+    CHECK(micAfter.status == kAudioHardwareNoError && micAfter.seed == micClock.seed && micAfter.sampleTime >= micClock.sampleTime,
+          "starting the Return disturbed the Mic's clock");
+    ExpectAppSlotNotifications(0, "the Return started");
+    // Its first read: nothing has played, so it reads in step with the output device.
+    ExpectReturnSilence(t, kCycleFrames, "the Return before anything played");
+
+    // Each process that starts playing gets a slot of its own, and the app is told.
+    StartOutput(kOutA1, 1, "client A1 starts");
+    model->pid[1] = kOutPidA;
+    model->playing[1] = 1;
+    ExpectModel(model, "client A1 plays");
+    CHECK(IsRunning(kRoleOutput) == 1, "the output device is not running");
+    const ZeroTimeStamp outputClock = GetZero(kRoleOutput);
+    const ZeroTimeStamp returnAgain = GetZero(kRoleReturn);
+    CHECK(outputClock.status == kAudioHardwareNoError && outputClock.seed == returnClock.seed && outputClock.sampleTime <= returnAgain.sampleTime
+          && outputClock.sampleTime >= returnClock.sampleTime && fmod(outputClock.sampleTime, kZeroTimeStampPeriod) == 0.0,
+          "the output device and the Return do not share their timeline");
+    StartOutput(kOutB, 1, "client B starts");
+    model->pid[2] = kOutPidB;
+    model->playing[2] = 1;
+    StartOutput(kOutA2, 1, "a second client of process A starts");
+    StartOutput(kOutC, 1, "client C starts");
+    model->pid[3] = kOutPidC;
+    model->playing[3] = 1;
+    StartOutput(kOutNoPid, 1, "a client without a process starts");
+    StartOutput(kOutUnknown, 0, "a client the driver was never told about starts");
+    ExpectModel(model, "A, B and C play");
+
+    // 300 cycles (three seconds, more than two laps of the ring): every process on its own slot,
+    // the two clients of A added up, the unannounced client and the one without a process on the
+    // shared slot. The host's IO thread calls them in a different order every cycle.
+    const Player everyone[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutC, kSigC },
+                                { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix mix;
+    memset(&mix, 0, sizeof(mix));
+    mix.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid);
+    mix.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    mix.slot[2] = SIG(kSigB);
+    mix.slot[3] = SIG(kSigC);
+    t = PlayAndExpect(t, 300, everyone, (int)COUNT(everyone), &mix, "every process on its own slot");
+
+    // Reads that straddle the end of what was played get the sound, then silence; the ring holds
+    // a second; what has left the ring is silence.
+    ExpectReturnRead(t - 100, t - 100, kCycleFrames, &mix, 0, 100, "Return read across the write position");
+    ExpectReturnSilence(t, kCycleFrames, "Return read ahead of the output device");
+    ExpectReturnSilence(t + 100000, kCycleFrames, "Return read far ahead of the output device");
+    ExpectReturn(t - kOneSecond, kCycleFrames, &mix, "Return read one second back");
+    ExpectReturnSilence(t - kRingFrames - kCycleFrames, kCycleFrames, "Return read beyond the ring");
+    ExpectReturnSilence(-200, kCycleFrames, "Return read across the timeline origin");
+
+    // A process stops: its slot falls silent but stays its own; a buffer that arrives for a client
+    // that is not playing goes to the shared slot; when it plays again, it is back on its slot.
+    StopOutput(kOutB, 1, "client B stops");
+    model->playing[2] = 0;
+    ExpectModel(model, "B stopped");
+    const Player withoutB[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutC, kSigC }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix quietB = mix;
+    quietB.slot[2] = 0;
+    t = PlayAndExpect(t, 6, withoutB, (int)COUNT(withoutB), &quietB, "B stopped");
+    SlotMix lateB = quietB;
+    lateB.slot[0] |= SIG(kSigB);
+    t = PlayAndExpect(t, 2, everyone, (int)COUNT(everyone), &lateB, "a buffer of a client that does not play");
+    StartOutput(kOutB, 1, "client B starts again");
+    model->playing[2] = 1;
+    ExpectModel(model, "B plays again");
+    t = PlayAndExpect(t, 6, everyone, (int)COUNT(everyone), &mix, "B is back on its slot");
+
+    // One of A's clients leaves while it plays (the host stops it afterwards): A keeps playing on
+    // its slot with the other one. When both stop, the slot falls silent; when one comes back,
+    // the slot is A's again.
+    CHECK(RemoveClient(kRoleOutput, kOutA2, kOutPidA) == kAudioHardwareNoError, "removing client A2 failed");
+    ExpectAppSlotNotifications(1, "client A2 left while it played");
+    CHECK(DRV->StopIO(gDriver, gDevice[kRoleOutput], kOutA2) == kAudioHardwareNoError, "StopIO for the removed client A2 failed");
+    ExpectAppSlotNotifications(0, "StopIO for a removed client");
+    ExpectModel(model, "A2 left, A1 plays on");
+    const Player onlyA1[] = { { kOutA1, kSigA1 }, { kOutB, kSigB }, { kOutC, kSigC }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix soloA1 = mix;
+    soloA1.slot[1] = SIG(kSigA1);
+    t = PlayAndExpect(t, 6, onlyA1, (int)COUNT(onlyA1), &soloA1, "A plays with one client");
+    StopOutput(kOutA1, 1, "client A1 stops");
+    model->playing[1] = 0;
+    ExpectModel(model, "A stopped");
+    const Player noA[] = { { kOutB, kSigB }, { kOutC, kSigC }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix quietA = mix;
+    quietA.slot[1] = 0;
+    t = PlayAndExpect(t, 6, noA, (int)COUNT(noA), &quietA, "A stopped");
+    CHECK(AddClient(kRoleOutput, kOutA2, kOutPidA) == kAudioHardwareNoError, "announcing client A2 again failed");
+    StartOutput(kOutA2, 1, "client A2 comes back");
+    model->playing[1] = 1;
+    ExpectModel(model, "A plays again");
+    const Player onlyA2[] = { { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutC, kSigC }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix soloA2 = mix;
+    soloA2.slot[1] = SIG(kSigA2);
+    t = PlayAndExpect(t, 6, onlyA2, (int)COUNT(onlyA2), &soloA2, "A is back on its slot");
+    StartOutput(kOutA1, 1, "client A1 comes back");
+    t = PlayAndExpect(t, 6, everyone, (int)COUNT(everyone), &mix, "both clients of A again");
+
+    // C stops and leaves. Its process keeps the slot (quiet) until it is needed.
+    StopOutput(kOutC, 1, "client C stops");
+    CHECK(RemoveClient(kRoleOutput, kOutC, kOutPidC) == kAudioHardwareNoError, "removing client C failed");
+    ExpectAppSlotNotifications(0, "a stopped client left");
+    model->playing[3] = 0;
+    ExpectModel(model, "C left");
+
+    // Twelve more processes take the remaining slots 4 to 15.
+    Player all[64];
+    int allCount = 0;
+    all[allCount++] = (Player){ kOutA1, kSigA1 };
+    all[allCount++] = (Player){ kOutA2, kSigA2 };
+    all[allCount++] = (Player){ kOutB, kSigB };
+    all[allCount++] = (Player){ kOutUnknown, kSigUnknown };
+    all[allCount++] = (Player){ kOutNoPid, kSigNoPid };
+    SlotMix full;
+    memset(&full, 0, sizeof(full));
+    full.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid);
+    full.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    full.slot[2] = SIG(kSigB);
+    for (int i = 0; i < kFillers; ++i) {
+        CHECK(AddClient(kRoleOutput, (UInt32)(kFillerClient + i), kFillerPid + i) == kAudioHardwareNoError, "announcing filler %d failed", i);
+        StartOutput((UInt32)(kFillerClient + i), 1, "a filler starts");
+        model->pid[4 + i] = kFillerPid + i;
+        model->playing[4 + i] = 1;
+        full.slot[4 + i] = SIG(kFillerSignal + i);
+        all[allCount++] = (Player){ (UInt32)(kFillerClient + i), kFillerSignal + i };
+    }
+    ExpectModel(model, "fifteen slots taken");
+    t = PlayAndExpect(t, 6, all, allCount, &full, "fifteen slots taken");
+
+    // Two of them stop: slot 9 first, then slot 5. Slot 3 (C) has been quiet the longest.
+    StopOutput((UInt32)(kFillerClient + 5), 1, "the filler on slot 9 stops");
+    model->playing[9] = 0;
+    StopOutput((UInt32)(kFillerClient + 1), 1, "the filler on slot 5 stops");
+    model->playing[5] = 0;
+    ExpectModel(model, "two fillers stopped");
+
+    // New processes take the slots that have been quiet the longest, in that order: 3, 9, 5.
+    // A process whose slot was taken loses it.
+    static const int kReused[3] = { 3, 9, 5 };
+    allCount = 0;
+    all[allCount++] = (Player){ kOutA1, kSigA1 };
+    all[allCount++] = (Player){ kOutA2, kSigA2 };
+    all[allCount++] = (Player){ kOutB, kSigB };
+    all[allCount++] = (Player){ kOutUnknown, kSigUnknown };
+    all[allCount++] = (Player){ kOutNoPid, kSigNoPid };
+    for (int i = 0; i < kFillers; ++i) {
+        if (i != 1 && i != 5) {
+            all[allCount++] = (Player){ (UInt32)(kFillerClient + i), kFillerSignal + i };
+        }
+    }
+    full.slot[9] = 0;
+    full.slot[5] = 0;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(AddClient(kRoleOutput, (UInt32)(kExtraClient + i), kExtraPid + i) == kAudioHardwareNoError, "announcing extra process %d failed", i);
+        StartOutput((UInt32)(kExtraClient + i), 1, "a new process when every slot was taken");
+        model->pid[kReused[i]] = kExtraPid + i;
+        model->playing[kReused[i]] = 1;
+        full.slot[kReused[i]] = SIG(kExtraSignal + i);
+        all[allCount++] = (Player){ (UInt32)(kExtraClient + i), kExtraSignal + i };
+        ExpectModel(model, "a quiet slot was reused");
+    }
+
+    // Now every slot plays: further processes share slot 0, each listed once; so does C when it
+    // comes back, since its slot is gone.
+    CHECK(AddClient(kRoleOutput, kExtraClient + 3, kExtraPid + 3) == kAudioHardwareNoError && AddClient(kRoleOutput, kExtraClient + 4, kExtraPid + 3) == kAudioHardwareNoError
+          && AddClient(kRoleOutput, kExtraClient + 5, kExtraPid + 4) == kAudioHardwareNoError && AddClient(kRoleOutput, kOutC, kOutPidC) == kAudioHardwareNoError,
+          "announcing the overflow clients failed");
+    StartOutput(kExtraClient + 3, 1, "an overflow process starts");
+    StartOutput(kExtraClient + 4, 1, "a second client of the overflow process starts");
+    StartOutput(kExtraClient + 5, 1, "another overflow process starts");
+    StartOutput(kOutC, 1, "C comes back without a slot");
+    model->shared[model->sharedCount++] = kExtraPid + 3;
+    model->shared[model->sharedCount++] = kExtraPid + 4;
+    model->shared[model->sharedCount++] = kOutPidC;
+    ExpectModel(model, "overflow on the shared slot");
+    all[allCount++] = (Player){ kExtraClient + 3, kExtraSignal + 3 };
+    all[allCount++] = (Player){ kExtraClient + 4, kExtraSignal + 4 };
+    all[allCount++] = (Player){ kExtraClient + 5, kExtraSignal + 5 };
+    all[allCount++] = (Player){ kOutC, kSigC };
+    full.slot[0] |= SIG(kExtraSignal + 3) | SIG(kExtraSignal + 4) | SIG(kExtraSignal + 5) | SIG(kSigC);
+    t = PlayAndExpect(t, 6, all, allCount, &full, "all slots and the shared slot");
+
+    // The overflow process's two clients stop one after the other: it stays listed until the
+    // second one stops. Then a filler stops, and the overflow process gets that slot when it
+    // plays again.
+    StopOutput(kExtraClient + 3, 1, "one client of the overflow process stops");
+    ExpectModel(model, "one client of the overflow process stopped");
+    StopOutput(kExtraClient + 4, 1, "the other client of the overflow process stops");
+    model->shared[0] = model->shared[--model->sharedCount];
+    ExpectModel(model, "the overflow process stopped");
+    StopOutput((UInt32)(kFillerClient + 8), 1, "the filler on slot 12 stops");
+    model->playing[12] = 0;
+    StartOutput(kExtraClient + 3, 1, "the overflow process plays again");
+    model->pid[12] = kExtraPid + 3;
+    model->playing[12] = 1;
+    ExpectModel(model, "the overflow process got a slot");
+    allCount = 0;
+    all[allCount++] = (Player){ kOutA1, kSigA1 };
+    all[allCount++] = (Player){ kOutA2, kSigA2 };
+    all[allCount++] = (Player){ kOutB, kSigB };
+    all[allCount++] = (Player){ kOutUnknown, kSigUnknown };
+    all[allCount++] = (Player){ kOutNoPid, kSigNoPid };
+    for (int i = 0; i < kFillers; ++i) {
+        if (i != 1 && i != 5 && i != 8) {
+            all[allCount++] = (Player){ (UInt32)(kFillerClient + i), kFillerSignal + i };
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        all[allCount++] = (Player){ (UInt32)(kExtraClient + i), kExtraSignal + i };
+    }
+    all[allCount++] = (Player){ kExtraClient + 3, kExtraSignal + 3 };
+    all[allCount++] = (Player){ kExtraClient + 5, kExtraSignal + 5 };
+    all[allCount++] = (Player){ kOutC, kSigC };
+    full.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid) | SIG(kExtraSignal + 5) | SIG(kSigC);
+    full.slot[12] = SIG(kExtraSignal + 3);
+    t = PlayAndExpect(t, 6, all, allCount, &full, "the overflow process on its new slot");
+
+    // Everybody but A, B and the two clients without a slot stops and leaves. Their processes
+    // keep their slots, quiet.
+    for (int i = 0; i < kFillers; ++i) {
+        if (i != 1 && i != 5 && i != 8) {
+            StopOutput((UInt32)(kFillerClient + i), 1, "a filler stops");
+            model->playing[4 + i] = 0;
+        }
+        CHECK(RemoveClient(kRoleOutput, (UInt32)(kFillerClient + i), kFillerPid + i) == kAudioHardwareNoError, "removing filler %d failed", i);
+    }
+    for (int i = 0; i < kExtras; ++i) {
+        if (i != 4) {
+            StopOutput((UInt32)(kExtraClient + i), 1, "an extra process stops");
+        }
+        CHECK(RemoveClient(kRoleOutput, (UInt32)(kExtraClient + i), kExtraPid + (i < 4 ? i : i - 1)) == kAudioHardwareNoError, "removing extra client %d failed", i);
+    }
+    StopOutput(kOutC, 1, "C stops");
+    CHECK(RemoveClient(kRoleOutput, kOutC, kOutPidC) == kAudioHardwareNoError, "removing client C failed");
+    for (int slot = 3; slot < kAppSlotCount; ++slot) {
+        model->playing[slot] = 0;
+    }
+    model->sharedCount = 0;
+    ExpectAppSlotNotifications(0, "the clients left");
+    ExpectModel(model, "only A and B play");
+    const Player abu[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    SlotMix ab;
+    memset(&ab, 0, sizeof(ab));
+    ab.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid);
+    ab.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    ab.slot[2] = SIG(kSigB);
+    t = PlayAndExpect(t, 6, abu, (int)COUNT(abu), &ab, "only A and B play");
+    return t;
+}
+
+// The Return starts after the output device: it reads back to where the current run of sound
+// began, if that was at most half a second ago, and gives the delay back where everything is
+// silent. Leaves the Return running and reading in step.
+static SInt64 TestPreroll(SInt64 t)
+{
+    const Player abu[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    const Player hush[] = { { kOutA1, 0 }, { kOutA2, 0 }, { kOutB, 0 }, { kOutUnknown, 0 }, { kOutNoPid, 0 } };
+    const int players = (int)COUNT(abu);
+    SlotMix ab;
+    memset(&ab, 0, sizeof(ab));
+    ab.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid);
+    ab.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    ab.slot[2] = SIG(kSigB);
+    enum { kGap = 20 * kCycleFrames };
+
+    // 1. The Return stops; the output device plays on, with a gap, so that a new run of sound
+    // begins. Ten cycles later the Return starts: it hears the run from its first frame on,
+    // 4800 frames behind, and nothing twice. Then the players fall silent, first playing silence,
+    // then not playing at all: the delay is given back in one step, and from then on the Return
+    // reads in step.
+    {
+        CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+        CHECK(IsRunning(kRoleReturn) == 0 && IsRunning(kRoleOutput) == 1, "after stopping the Return: running flags are wrong");
+        CHECK(GetZero(kRoleOutput).status == kAudioHardwareNoError, "stopping the Return stopped the output device's clock");
+        t += kGap;
+        const SInt64 runStart = t;
+        enum { kLead = 10, kSound = 40, kQuiet = 20 };
+        for (int cycle = 0; cycle <= kLead; ++cycle, t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, abu, players);
+        }
+        const SInt64 start = runStart + kLead * kCycleFrames;
+        const SInt64 delay = start - runStart;
+        const SInt64 quietStart = runStart + kSound * kCycleFrames;
+        const SInt64 quietEnd = quietStart + kQuiet * kCycleFrames;
+        CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+        for (SInt64 w = start; w < quietEnd + kGap; w += kCycleFrames) {
+            if (w != start) {
+                if (w < quietStart || w >= quietEnd) {
+                    OutputCycle(w, kCycleFrames, abu, players);
+                } else if (w < quietStart + kQuiet / 2 * kCycleFrames) {
+                    OutputCycle(w, kCycleFrames, hush, players);
+                } else {
+                    OutputCycle(w, kCycleFrames, NULL, 0);
+                }
+            }
+            const SInt64 source = (w - delay < quietStart) ? w - delay : w;
+            const Boolean sound = source < quietStart || source >= quietEnd;
+            ExpectReturnRead(w, source, kCycleFrames, sound ? &ab : NULL, 0, sound ? kCycleFrames : 0,
+                             (w - delay < quietStart) ? "the Return started late and reads from the start of the run" : "the delay was given back in the silence");
+        }
+        t = quietEnd + kGap;
+        ExpectReturnSilence(runStart - kCycleFrames, kCycleFrames, "the gap before the run");
+        ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "in step after the preroll");
+    }
+
+    // 2. The run begins with two cycles of silence: the Return skips them at once and reads
+    // 3840 frames behind, from the first sound on.
+    {
+        CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+        t += kGap;
+        const SInt64 runStart = t;
+        for (int cycle = 0; cycle <= 10; ++cycle, t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, cycle < 2 ? hush : abu, players);
+        }
+        const SInt64 start = t - kCycleFrames;
+        CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+        for (SInt64 w = start; w < start + 8 * kCycleFrames; w += kCycleFrames) {
+            if (w != start) {
+                OutputCycle(w, kCycleFrames, abu, players);
+            }
+            ExpectReturnRead(w, w - (start - runStart - 2 * kCycleFrames), kCycleFrames, &ab, 0, kCycleFrames, "the silence at the start of the run is skipped");
+        }
+        t = start + 8 * kCycleFrames;
+    }
+
+    // 3. The run began exactly half a second before the Return's first read: it is all there.
+    {
+        CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+        t += kGap;
+        const SInt64 runStart = t;
+        const SInt64 start = runStart + kMaxPreroll;
+        for (; t <= start; t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, abu, players);
+        }
+        CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+        ExpectReturnRead(start, runStart, kCycleFrames, &ab, 0, kCycleFrames, "a run that began half a second ago");
+        OutputCycle(t, kCycleFrames, abu, players);
+        ExpectReturnRead(t, runStart + kCycleFrames, kCycleFrames, &ab, 0, kCycleFrames, "a run that began half a second ago, second read");
+        t += kCycleFrames;
+    }
+
+    // 4. One cycle more: too long ago. The Return reads in step and the beginning is lost.
+    {
+        CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+        t += kGap;
+        const SInt64 start = t + kMaxPreroll + kCycleFrames;
+        for (; t <= start; t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, abu, players);
+        }
+        CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+        ExpectReturn(start, kCycleFrames, &ab, "a run that began more than half a second ago");
+        OutputCycle(t, kCycleFrames, abu, players);
+        ExpectReturn(t, kCycleFrames, &ab, "a run that began more than half a second ago, second read");
+        t += kCycleFrames;
+    }
+
+    // 5. Only silence was played when the Return starts: no delay at all, the first sound comes
+    // in step.
+    {
+        CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+        t += kGap;
+        for (int cycle = 0; cycle <= 10; ++cycle, t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, NULL, 0);
+        }
+        CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+        ExpectReturnSilence(t - kCycleFrames, kCycleFrames, "the Return started while nothing sounded");
+        for (int cycle = 0; cycle < 6; ++cycle, t += kCycleFrames) {
+            OutputCycle(t, kCycleFrames, abu, players);
+            ExpectReturn(t, kCycleFrames, &ab, "the first sound after a silent start");
+        }
+    }
+    return t;
+}
+
+// Hostile and odd IO on the output pair. Runs with the Return reading in step.
+static SInt64 TestOutputOddities(SInt64 t)
+{
+    const Player abu[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    const Player a1[] = { { kOutA1, kSigA1 } };
+    SlotMix ab;
+    memset(&ab, 0, sizeof(ab));
+    ab.slot[0] = SIG(kSigUnknown) | SIG(kSigNoPid);
+    ab.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    ab.slot[2] = SIG(kSigB);
+    SlotMix soloA1;
+    memset(&soloA1, 0, sizeof(soloA1));
+    soloA1.slot[1] = SIG(kSigA1);
+
+    // Timestamps no host should send: reads are silent, writes are dropped.
+    OutputCycle(t, kCycleFrames, abu, (int)COUNT(abu));
+    t += kCycleFrames;
+    static const Float64 kWeirdTimes[] = { -480.0, -1.0e12, 1.0e18, -1.0e18, 1.0e300, (Float64)INFINITY, (Float64)-INFINITY, (Float64)NAN, -1.0 };
+    for (size_t i = 0; i < COUNT(kWeirdTimes); ++i) {
+        Float32* buffer = ReturnRead(kWeirdTimes[i], kCycleFrames);
+        UInt32 loud = 0;
+        for (UInt32 s = 0; s < kCycleFrames * kReturnChannels; ++s) {
+            loud += (buffer[s] != 0.0f) ? 1 : 0;
+        }
+        CHECK(loud == 0, "Return read at sample time %g is not silent (%u samples)", kWeirdTimes[i], (unsigned)loud);
+        free(buffer);
+        Float32 junk[16 * kOutputChannels];
+        FillJunk(junk, 16 * kOutputChannels);
+        CHECK(RunOperation(kRoleOutput, kOutA1, kAudioServerPlugInIOOperationProcessOutput, kWeirdTimes[i], junk, 16) == kAudioHardwareNoError,
+              "ProcessOutput at sample time %g failed", kWeirdTimes[i]);
+        CHECK(RunOperation(kRoleOutput, kAudioServerPlugInHostClientID, kAudioServerPlugInIOOperationWriteMix, kWeirdTimes[i], junk, 16) == kAudioHardwareNoError,
+              "WriteMix at sample time %g failed", kWeirdTimes[i]);
+    }
+    ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "the last cycle after dropped writes");
+    ExpectReturnSilence(t, kCycleFrames, "after dropped writes");
+
+    // A cycle longer than half the ring is dropped; the longest one that is not arrives whole.
+    OutputCycle(t, kRingFrames / 2 + 1, a1, 1);
+    ExpectReturnSilence(t, kCycleFrames, "a cycle longer than half the ring");
+    ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "the last cycle before an oversized one");
+    OutputCycle(t, kRingFrames / 2, a1, 1);
+    ExpectReturn(t, kRingFrames / 2, &soloA1, "a cycle of half the ring");
+    ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "the cycle before one of half the ring");
+    t += kRingFrames / 2;
+    OutputCycle(t, 0, abu, (int)COUNT(abu));
+    free(ReturnRead((Float64)t, 0));
+    t = PlayAndExpect(t, 3, abu, (int)COUNT(abu), &ab, "after the long cycle");
+
+    // Wrong stream, wrong buffer, foreign operations.
+    {
+        Float32 buffer[kCycleFrames * kReturnChannels];
+        const AudioServerPlugInIOCycleInfo cycle = MakeCycle(++gCycleCounter, kCycleFrames, (Float64)t, (Float64)t);
+        FillJunk(buffer, kCycleFrames * kReturnChannels);
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleReturn], kOutA1, kAudioServerPlugInIOOperationProcessOutput, kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareBadStreamError,
+              "ProcessOutput accepted the Return's stream");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleFeed], kOutA1, kAudioServerPlugInIOOperationProcessOutput, kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareBadStreamError,
+              "ProcessOutput accepted the Feed's stream");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleReturn], gStream[kRoleOutput], kReturnClient, kAudioServerPlugInIOOperationReadInput, kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareBadStreamError,
+              "the Return read through the output device's stream");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleReturn], gStream[kRoleMic], kReturnClient, kAudioServerPlugInIOOperationReadInput, kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareBadStreamError,
+              "the Return read through the Mic's stream");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleOutput], kOutA1, kAudioServerPlugInIOOperationProcessOutput, kCycleFrames, &cycle, NULL, NULL) != kAudioHardwareNoError,
+              "ProcessOutput accepted a NULL buffer");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleOutput], kOutA1, kAudioServerPlugInIOOperationWriteMix, kCycleFrames, Null(), buffer, NULL) != kAudioHardwareNoError,
+              "WriteMix accepted NULL cycle info");
+        CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleReturn], gStream[kRoleReturn], kReturnClient, kAudioServerPlugInIOOperationReadInput, kCycleFrames, &cycle, NULL, NULL) != kAudioHardwareNoError,
+              "the Return read into a NULL buffer");
+        // Operations the devices declined leave the buffer alone and write nothing.
+        static const UInt32 kDeclinedOnOutput[] = { kAudioServerPlugInIOOperationReadInput, kAudioServerPlugInIOOperationMixOutput,
+                                                    kAudioServerPlugInIOOperationProcessMix, kAudioServerPlugInIOOperationConvertMix };
+        static const UInt32 kDeclinedOnReturn[] = { kAudioServerPlugInIOOperationProcessOutput, kAudioServerPlugInIOOperationWriteMix,
+                                                    kAudioServerPlugInIOOperationConvertInput, kAudioServerPlugInIOOperationProcessInput };
+        for (size_t i = 0; i < COUNT(kDeclinedOnOutput); ++i) {
+            CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleOutput], kOutA1, kDeclinedOnOutput[i], kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareNoError,
+                  "a declined operation on the output device failed");
+        }
+        for (size_t i = 0; i < COUNT(kDeclinedOnReturn); ++i) {
+            CHECK(DRV->DoIOOperation(gDriver, gDevice[kRoleReturn], gStream[kRoleReturn], kReturnClient, kDeclinedOnReturn[i], kCycleFrames, &cycle, buffer, NULL) == kAudioHardwareNoError,
+                  "a declined operation on the Return failed");
+        }
+        Boolean untouched = true;
+        for (UInt32 i = 0; i < kCycleFrames * kReturnChannels; ++i) {
+            untouched = untouched && buffer[i] == 12345.0f;
+        }
+        CHECK(untouched, "a declined IO operation on the output pair modified the buffer");
+        ExpectReturnSilence(t, kCycleFrames, "after declined operations");
+        ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "the last cycle after declined operations");
+    }
+
+    // An output device that skips a cycle leaves a hole of silence, not old sound - although the
+    // ring holds old sound at exactly these positions - and what came before the hole is gone.
+    for (int cycle = 0; cycle < 200; ++cycle, t += kCycleFrames) {
+        OutputCycle(t, kCycleFrames, abu, (int)COUNT(abu));
+    }
+    OutputCycle(t + kCycleFrames, kCycleFrames, abu, (int)COUNT(abu));
+    ExpectReturnSilence(t, kCycleFrames, "the cycle the output device skipped");
+    ExpectReturn(t + kCycleFrames, kCycleFrames, &ab, "the cycle after the skipped one");
+    ExpectReturnRead(t + 240, t + 240, kCycleFrames, &ab, 240, kCycleFrames, "read across the end of the hole");
+    ExpectReturnSilence(t - kCycleFrames, kCycleFrames, "sound from before the hole");
+    t += 2 * kCycleFrames;
+
+    // A client's buffer of a cycle that never gets its WriteMix is never heard: that cycle is a
+    // hole like a skipped one, and the next cycle is not disturbed by it.
+    {
+        Float32 buffer[kCycleFrames * kOutputChannels];
+        FillJunk(buffer, kCycleFrames * kOutputChannels);
+        CHECK(RunOperation(kRoleOutput, kOutA1, kAudioServerPlugInIOOperationProcessOutput, (Float64)t, buffer, kCycleFrames) == kAudioHardwareNoError,
+              "ProcessOutput of an unfinished cycle failed");
+        ExpectReturnSilence(t, kCycleFrames, "a cycle without its WriteMix");
+        ExpectReturn(t - kCycleFrames, kCycleFrames, &ab, "the cycle before an unfinished one");
+        t = PlayAndExpect(t + kCycleFrames, 3, abu, (int)COUNT(abu), &ab, "the cycles after an unfinished one");
+        ExpectReturnSilence(t - 4 * kCycleFrames, kCycleFrames, "the unfinished cycle, after the next ones");
+    }
+    return t;
+}
+
+// Everything on the output pair stops and starts again: a new timeline, on which nothing of the
+// previous one may be heard - not even a cycle that the output device began and never finished.
+// Leaves A1, A2, B and W playing, and the unannounced client.
+static SInt64 TestOutputRestart(SInt64 t, SlotModel* model)
+{
+    const Player abu[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutNoPid, kSigNoPid } };
+    OutputCycle(t, kCycleFrames, abu, (int)COUNT(abu));
+    t += kCycleFrames;
+    const SInt64 unfinished = t;
+    {
+        Float32 buffer[kCycleFrames * kOutputChannels];
+        for (UInt32 i = 0; i < kCycleFrames; ++i) {
+            buffer[2 * i] = Signal(kSigA2, unfinished + i, 0);
+            buffer[2 * i + 1] = Signal(kSigA2, unfinished + i, 1);
+        }
+        CHECK(RunOperation(kRoleOutput, kOutA1, kAudioServerPlugInIOOperationProcessOutput, (Float64)unfinished, buffer, kCycleFrames) == kAudioHardwareNoError,
+              "ProcessOutput of the last, unfinished cycle failed");
+    }
+    const ZeroTimeStamp before = GetZero(kRoleOutput);
+    StopOutput(kOutA1, 1, "A1 stops for the restart");
+    StopOutput(kOutA2, 1, "A2 stops for the restart");
+    StopOutput(kOutB, 1, "B stops for the restart");
+    StopOutput(kOutNoPid, 1, "the client without a process stops for the restart");
+    StopOutput(kOutUnknown, 0, "the unannounced client stops for the restart");
+    model->playing[1] = 0;
+    model->playing[2] = 0;
+    ExpectModel(model, "nobody plays");
+    CHECK(IsRunning(kRoleOutput) == 0 && IsRunning(kRoleReturn) == 1, "the output device still runs after all its clients stopped");
+    CHECK(DRV->StopIO(gDriver, gDevice[kRoleOutput], kOutA1) == kAudioHardwareNotRunningError, "one StopIO too many on the output device was accepted");
+    CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "StopIO failed on the Return");
+    CHECK(IsRunning(kRoleOutput) == 0 && IsRunning(kRoleReturn) == 0, "still running after both devices stopped");
+    CHECK(GetZero(kRoleOutput).status == kAudioHardwareNotRunningError && GetZero(kRoleReturn).status == kAudioHardwareNotRunningError,
+          "the output pair still has a clock after both devices stopped");
+    CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNotRunningError, "one StopIO too many on the Return was accepted");
+    CHECK(IsRunning(kRoleMic) == 1 && GetZero(kRoleMic).status == kAudioHardwareNoError, "stopping the output pair stopped the Mic");
+
+    CHECK(DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "restarting the Return failed");
+    const ZeroTimeStamp after = GetZero(kRoleReturn);
+    CHECK(after.status == kAudioHardwareNoError && after.seed != before.seed && after.sampleTime == 0.0 && after.hostTime > before.hostTime,
+          "the restart did not begin a new timeline (seed %llu -> %llu, sample %f)", (unsigned long long)before.seed, (unsigned long long)after.seed, after.sampleTime);
+    ExpectReturnSilence(0, kCycleFrames, "new timeline, the Return's first read");
+    StartOutput(kOutA1, 1, "A1 starts on the new timeline");
+    model->playing[1] = 1;
+    ExpectModel(model, "A1 plays on the new timeline");
+    for (SInt64 old = 0; old < 3 * kOneSecond; old += kCycleFrames) {
+        ExpectReturnSilence(old, kCycleFrames, "new timeline, before anything played");
+    }
+    ExpectReturnSilence(unfinished - kCycleFrames, kCycleFrames, "new timeline, at the last position of the old one");
+
+    // The first cycle of the new timeline happens to be where the old one ended unfinished.
+    const Player a1[] = { { kOutA1, kSigA1 } };
+    SlotMix soloA1;
+    memset(&soloA1, 0, sizeof(soloA1));
+    soloA1.slot[1] = SIG(kSigA1);
+    OutputCycle(unfinished, kCycleFrames, a1, 1);
+    ExpectReturnRead(unfinished - kCycleFrames, unfinished - kCycleFrames, 2 * kCycleFrames, &soloA1, kCycleFrames, 2 * kCycleFrames,
+                     "the first cycle of the new timeline, where the old one ended unfinished");
+    t = unfinished + kCycleFrames;
+
+    // The players of the concurrency test. W gets the slot that has been quiet the longest: 4.
+    StartOutput(kOutA2, 1, "A2 starts on the new timeline");
+    StartOutput(kOutB, 1, "B starts on the new timeline");
+    StartOutput(kOutUnknown, 0, "the unannounced client starts on the new timeline");
+    CHECK(AddClient(kRoleOutput, kOutW, kOutPidW) == kAudioHardwareNoError, "announcing client W failed");
+    StartOutput(kOutW, 1, "W starts");
+    model->playing[2] = 1;
+    model->pid[4] = kOutPidW;
+    model->playing[4] = 1;
+    ExpectModel(model, "the players of the concurrency test");
+    const Player players[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutW, kSigW } };
+    SlotMix mix;
+    memset(&mix, 0, sizeof(mix));
+    mix.slot[0] = SIG(kSigUnknown);
+    mix.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    mix.slot[2] = SIG(kSigB);
+    mix.slot[4] = SIG(kSigW);
+    return PlayAndExpect(t, 10, players, (int)COUNT(players), &mix, "the players of the concurrency test");
 }
 
 //==================================================================================================
@@ -2379,6 +4077,306 @@ static void TestMapSwitching(void)
     ExpectSlotMap(kSwitchMaps[last], kSwitchMapPairs[last], "the map after the switcher finished");
 }
 
+// The output pair under concurrency: an IO thread of the output device with several clients, a
+// Return reader close behind it, and a control thread that starts and stops clients - one of the
+// writer's among them, so that its sound moves between its slot and the shared one - while it
+// reads properties and changes the volume. Every frame the reader gets has to be silence on every
+// channel, or one whole cycle of the output device: A's two clients added up on A's slot, B on
+// B's, the unannounced client on slot 0, and W exactly once, on slot 0 or on any slot that is
+// neither A's nor B's. Nothing torn, nothing stale, nothing doubled.
+typedef struct {
+    StressShared*   shared;
+    unsigned        seed;
+    Boolean         jumpy;          // writer: jump around now and then
+    Boolean         mustHear;       // reader: audio that is in the ring must never come out as silence
+    UInt32          slotA;
+    UInt32          slotB;
+    SInt64          maxLag;
+    SInt64          spread;
+    long            badFrames;
+    long            signalFrames;
+    long            silentFrames;
+    long            missedFrames;
+    long            wOnShared;      // frames with W on slot 0
+    long            wOnOwn;         // frames with W on a slot of its own
+    long            errors;
+    long            jumps;
+    long            changes;        // control: app slot changes it caused
+    long            volumeChanges;  // control: volume changes it made
+    SInt64          badTime;
+    UInt32          badIndex;
+    int             badSlot;
+    Float32         badValue;
+} OutputStressThread;
+
+static const Player kStressPlayers[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutW, kSigW } };
+
+static void* OutputStressWriter(void* context)
+{
+    OutputStressThread* self = context;
+    enum { kPlayers = (int)COUNT(kStressPlayers) };
+    Float32 buffer[kStressFrames * kOutputChannels];
+    UInt64 counter = 3000000;
+    SInt64 t = self->shared->base;
+    for (int cycle = 0; cycle < kStressCycles; ++cycle) {
+        if (self->jumpy && rand_r(&self->seed) % 97 == 0) {
+            switch (rand_r(&self->seed) % 5) {
+            case 0: t += 1 + (SInt64)(rand_r(&self->seed) % 2000); break;
+            case 1: t += 60000 + (SInt64)(rand_r(&self->seed) % 140000); break;
+            case 2: t -= 1 + (SInt64)(rand_r(&self->seed) % 2000); break;
+            case 3: t -= 65536 - 600 + (SInt64)(rand_r(&self->seed) % 1200); break;
+            default: t -= (SInt64)(rand_r(&self->seed) % 300000); break;
+            }
+            if (t < self->shared->base) {
+                t = self->shared->base;
+            }
+            ++self->jumps;
+        }
+        const AudioServerPlugInIOCycleInfo info = MakeCycle(++counter, kStressFrames, (Float64)t, (Float64)t);
+        for (int p = 0; p < kPlayers; ++p) {
+            const Player* player = &kStressPlayers[(p + cycle) % kPlayers];
+            for (UInt32 i = 0; i < kStressFrames; ++i) {
+                buffer[2 * i] = Signal(player->signal, t + i, 0);
+                buffer[2 * i + 1] = Signal(player->signal, t + i, 1);
+            }
+            if (DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleOutput], player->client,
+                                   kAudioServerPlugInIOOperationProcessOutput, kStressFrames, &info, buffer, NULL) != kAudioHardwareNoError) {
+                ++self->errors;
+            }
+        }
+        if (DRV->DoIOOperation(gDriver, gDevice[kRoleOutput], gStream[kRoleOutput], kAudioServerPlugInHostClientID,
+                               kAudioServerPlugInIOOperationWriteMix, kStressFrames, &info, buffer, NULL) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        t += kStressFrames;
+        atomic_store(&self->shared->written, t);
+    }
+    atomic_store(&self->shared->done, 1);
+    return NULL;
+}
+
+static Boolean PairIs(const Float32* frame, UInt32 slot, UInt32 mask, SInt64 t)
+{
+    return frame[2 * slot] == MixValue(mask, t, 0) && frame[2 * slot + 1] == MixValue(mask, t, 1);
+}
+
+static void OutputStressClassify(OutputStressThread* self, const Float32* buffer, SInt64 t, SInt64 availableEnd, Boolean stillThere)
+{
+    for (UInt32 i = 0; i < kStressFrames; ++i) {
+        const Float32* frame = buffer + i * kReturnChannels;
+        const SInt64 when = t + i;
+        Boolean silent = true;
+        for (int c = 0; c < kReturnChannels && silent; ++c) {
+            silent = frame[c] == 0.0f;
+        }
+        if (silent) {
+            ++self->silentFrames;
+            if (self->mustHear && stillThere && when >= self->shared->base && when < availableEnd) {
+                ++self->missedFrames;
+            }
+            continue;
+        }
+        int bad = -1;
+        int wCount = 0;
+        if (!PairIs(frame, self->slotA, SIG(kSigA1) | SIG(kSigA2), when)) {
+            bad = (int)self->slotA;
+        } else if (!PairIs(frame, self->slotB, SIG(kSigB), when)) {
+            bad = (int)self->slotB;
+        } else if (PairIs(frame, 0, SIG(kSigUnknown) | SIG(kSigW), when)) {
+            ++wCount;
+            ++self->wOnShared;
+        } else if (!PairIs(frame, 0, SIG(kSigUnknown), when)) {
+            bad = 0;
+        }
+        for (UInt32 slot = 1; slot < kAppSlotCount && bad < 0; ++slot) {
+            if (slot == self->slotA || slot == self->slotB || PairIs(frame, slot, 0, when)) {
+                continue;
+            }
+            if (PairIs(frame, slot, SIG(kSigW), when)) {
+                ++wCount;
+                ++self->wOnOwn;
+            } else {
+                bad = (int)slot;
+            }
+        }
+        if (bad < 0 && wCount != 1) {
+            bad = kAppSlotCount;    // W missing or doubled
+        }
+        if (bad < 0) {
+            ++self->signalFrames;
+        } else if (self->badFrames++ == 0) {
+            self->badTime = t;
+            self->badIndex = i;
+            self->badSlot = bad;
+            self->badValue = (bad < kAppSlotCount) ? frame[2 * bad] : (Float32)wCount;
+        }
+    }
+}
+
+static void* OutputStressReader(void* context)
+{
+    OutputStressThread* self = context;
+    Float32 buffer[kStressFrames * kReturnChannels];
+    UInt64 counter = 4000000;
+    while (!atomic_load(&self->shared->done)) {
+        const SInt64 lag = self->maxLag - (SInt64)(rand_r(&self->seed) % (unsigned)self->spread);
+        const SInt64 written = atomic_load(&self->shared->written);
+        const SInt64 t = written - lag;
+        const AudioServerPlugInIOCycleInfo info = MakeCycle(++counter, kStressFrames, (Float64)t, (Float64)t);
+        FillJunk(buffer, kStressFrames * kReturnChannels);
+        if (DRV->DoIOOperation(gDriver, gDevice[kRoleReturn], gStream[kRoleReturn], kReturnClient,
+                               kAudioServerPlugInIOOperationReadInput, kStressFrames, &info, buffer, NULL) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        const Boolean stillThere = atomic_load(&self->shared->written) - t < 60000;
+        OutputStressClassify(self, buffer, t, written, stillThere);
+    }
+    return NULL;
+}
+
+static void* OutputStressControl(void* context)
+{
+    OutputStressThread* self = context;
+    const AudioObjectPropertyAddress runningAddress = Address(kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal);
+    const AudioObjectPropertyAddress volumeAddress = Address(kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal);
+    UInt32 round = 0;
+    while (!atomic_load(&self->shared->done)) {
+        const UInt32 transient = 4000 + round % 40;
+        const pid_t pid = 9000 + (pid_t)(round % 50);
+        const Float32 volume = (round % 2 == 0) ? 0.5f : 0.25f;
+        ++round;
+        SInt32 triples[64][3];
+        UInt32 running = 0;
+        UInt32 used = 0;
+        Float64 sampleTime = 0;
+        UInt64 hostTime = 0;
+        UInt64 seed = 0;
+        if (AddClient(kRoleOutput, transient, pid) != kAudioHardwareNoError || DRV->StartIO(gDriver, gDevice[kRoleOutput], transient) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        ++self->changes;
+        if (GetAppSlots(triples, 64) < 3) {
+            ++self->errors;
+        }
+        if (DRV->GetPropertyData(gDriver, gDevice[kRoleOutput], 0, &runningAddress, 0, NULL, sizeof(running), &used, &running) != kAudioHardwareNoError || running != 1) {
+            ++self->errors;
+        }
+        if (DRV->GetZeroTimeStamp(gDriver, gDevice[kRoleReturn], kReturnClient, &sampleTime, &hostTime, &seed) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        // W stops and plays again: its sound goes to slot 0 meanwhile, and its slot may be taken.
+        if (DRV->StopIO(gDriver, gDevice[kRoleOutput], kOutW) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        ++self->changes;
+        if (round % 3 == 0) {
+            usleep(20);
+        }
+        if (DRV->StartIO(gDriver, gDevice[kRoleOutput], kOutW) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        ++self->changes;
+        if (DRV->StopIO(gDriver, gDevice[kRoleOutput], transient) != kAudioHardwareNoError || RemoveClient(kRoleOutput, transient, pid) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        ++self->changes;
+        // A second client of the Return comes and goes; the reader must not notice.
+        if (AddClient(kRoleReturn, kReturnClient2, getpid()) != kAudioHardwareNoError
+            || DRV->StartIO(gDriver, gDevice[kRoleReturn], kReturnClient2) != kAudioHardwareNoError
+            || DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient2) != kAudioHardwareNoError
+            || RemoveClient(kRoleReturn, kReturnClient2, getpid()) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        // The volume keys.
+        if (DRV->SetPropertyData(gDriver, gControl[kControlVolume], 0, &volumeAddress, 0, NULL, sizeof(volume), &volume) != kAudioHardwareNoError) {
+            ++self->errors;
+        }
+        ++self->volumeChanges;
+    }
+    return NULL;
+}
+
+static SInt64 RunOutputStress(SInt64 base, Boolean jumpy, const char* label)
+{
+    StressShared shared = { .base = base };
+    atomic_store(&shared.written, shared.base);
+    OutputStressThread writer = { .shared = &shared, .seed = 11, .jumpy = jumpy };
+    OutputStressThread reader = { .shared = &shared, .seed = 12, .mustHear = !jumpy, .slotA = 1, .slotB = 2, .maxLag = 4096, .spread = 4096 + 512 };
+    OutputStressThread control = { .shared = &shared };
+    pthread_t threads[3];
+    // The control thread alternates between two other volumes, so that each of its sets is a change.
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.0f, 1.0f, "full volume before the stress test");
+    const int volumeBefore = atomic_load(&gVolumeNotifications);
+    const UInt64 seedBefore = GetZero(kRoleReturn).seed;
+
+    CHECK(pthread_create(&threads[0], NULL, OutputStressReader, &reader) == 0, "pthread_create failed");
+    CHECK(pthread_create(&threads[1], NULL, OutputStressControl, &control) == 0, "pthread_create failed");
+    CHECK(pthread_create(&threads[2], NULL, OutputStressWriter, &writer) == 0, "pthread_create failed");
+    for (int i = 0; i < 3; ++i) {
+        pthread_join(threads[i], NULL);
+    }
+
+    CHECK(writer.errors == 0 && reader.errors == 0 && control.errors == 0, "%s: driver calls failed under concurrency: %ld/%ld/%ld", label,
+          writer.errors, reader.errors, control.errors);
+    CHECK(reader.badFrames == 0, "%s: the Return got %ld wrong frames (first: frame %u of the buffer at %lld, slot %d is %.0f; slot 16 means W was not there exactly once)",
+          label, reader.badFrames, (unsigned)reader.badIndex, (long long)reader.badTime, reader.badSlot, (double)reader.badValue);
+    CHECK(reader.missedFrames == 0, "%s: the Return got silence for %ld frames that were in the ring", label, reader.missedFrames);
+    CHECK(reader.signalFrames > 100000, "%s: the Return heard only %ld frames", label, reader.signalFrames);
+    CHECK(control.changes > 100, "%s: the control thread made only %ld changes", label, control.changes);
+    CHECK(!jumpy || writer.jumps > 100, "%s: the writer produced only %ld discontinuities", label, writer.jumps);
+    CHECK(IsRunning(kRoleOutput) == 1 && IsRunning(kRoleReturn) == 1, "%s: the output pair is not running after the stress test", label);
+    CHECK(GetZero(kRoleReturn).seed == seedBefore, "%s: the output pair's clock was restarted by the stress test", label);
+    CHECK(atomic_load(&gVolumeNotifications) - volumeBefore == (int)control.volumeChanges, "%s: %ld volume changes produced %d notifications", label,
+          control.volumeChanges, atomic_load(&gVolumeNotifications) - volumeBefore);
+    atomic_fetch_add(&gExpectedVolumeNotifications, (int)control.volumeChanges);
+    ExpectAppSlotNotifications((int)control.changes, label);
+    printf("  %s: %d cycles of %d clients%s; Return %ld signal / %ld silent / %ld bad / %ld missed frames, W on slot 0 in %ld and on a slot of its own in %ld frames; %ld slot changes\n",
+           label, kStressCycles, (int)COUNT(kStressPlayers), jumpy ? " with jumps" : "", reader.signalFrames, reader.silentFrames, reader.badFrames,
+           reader.missedFrames, reader.wOnShared, reader.wOnOwn, control.changes);
+    return atomic_load(&shared.written);
+}
+
+static void TestOutputConcurrency(SInt64 t)
+{
+    t = RunOutputStress(t + 10 * kOneSecond, false, "output pair");
+    RunOutputStress(t + 10 * kOneSecond, true, "output pair, jumping writer");
+
+    // A and B kept their slots; W plays, once; the volume is back to full.
+    SInt32 triples[64][3];
+    const int count = GetAppSlots(triples, 64);
+    int a = 0;
+    int b = 0;
+    int w = 0;
+    for (int i = 0; i < count; ++i) {
+        a += (triples[i][0] == kOutPidA && triples[i][1] == 1 && triples[i][2] == 1) ? 1 : 0;
+        b += (triples[i][0] == kOutPidB && triples[i][1] == 2 && triples[i][2] == 1) ? 1 : 0;
+        w += (triples[i][0] == kOutPidW && triples[i][2] == 1) ? 1 : 0;
+        CHECK(triples[i][2] == 0 || triples[i][0] == kOutPidA || triples[i][0] == kOutPidB || triples[i][0] == kOutPidW,
+              "process %d still plays after the stress test", (int)triples[i][0]);
+    }
+    CHECK(a == 1 && b == 1 && w == 1, "after the stress test the app slots list A %d, B %d and W %d times", a, b, w);
+    SetVolume(kAudioLevelControlPropertyScalarValue, 1.0f, 1.0f, "full volume after the stress test");
+}
+
+// The output pair stops; the app leaves the Return, and the output device is gone.
+static void StopOutputSide(void)
+{
+    StopOutput(kOutA1, 1, "final StopIO for A1");
+    StopOutput(kOutA2, 1, "final StopIO for A2");
+    StopOutput(kOutB, 1, "final StopIO for B");
+    StopOutput(kOutW, 1, "final StopIO for W");
+    StopOutput(kOutUnknown, 0, "final StopIO for the unannounced client");
+    CHECK(DRV->StopIO(gDriver, gDevice[kRoleReturn], kReturnClient) == kAudioHardwareNoError, "final StopIO failed on the Return");
+    CHECK(IsRunning(kRoleOutput) == 0 && IsRunning(kRoleReturn) == 0, "the output pair is still running at the end");
+    CHECK(RemoveClient(kRoleOutput, kOutA1, kOutPidA) == kAudioHardwareNoError && RemoveClient(kRoleOutput, kOutA2, kOutPidA) == kAudioHardwareNoError
+          && RemoveClient(kRoleOutput, kOutB, kOutPidB) == kAudioHardwareNoError && RemoveClient(kRoleOutput, kOutW, kOutPidW) == kAudioHardwareNoError
+          && RemoveClient(kRoleOutput, kOutNoPid, 0) == kAudioHardwareNoError, "removing the output clients failed");
+    ExpectAppSlotNotifications(0, "the output clients left");
+    CHECK(RemoveClient(kRoleReturn, kReturnClient, getpid()) == kAudioHardwareNoError, "removing the Return client failed");
+    ExpectDeviceListNotifications(1, "the app left the Return");
+    ExpectPublished(false, "after the app left the Return");
+}
+
 static void StopEverything(void)
 {
     CHECK(DRV->StopIO(gDriver, gDevice[kRoleFeed], kFeedClient) == kAudioHardwareNoError, "final StopIO failed on the Feed");
@@ -2414,14 +4412,21 @@ int main(int argc, char** argv)
         printf("FAIL: the driver does not publish the expected objects (%d checks, %d failed)\n", gChecks, gFailures);
         return 1;
     }
-    for (int role = 0; role < kRoleCount; ++role) {
-        printf("  %-16s device %u, stream %u\n", kExpectedUID[role], (unsigned)gDevice[role], (unsigned)gStream[role]);
-    }
 
     printf("[initialize]\n");
     CHECK(DRV->StartIO(gDriver, gDevice[kRoleMic], kClientA) == kAudioHardwareNotReadyError, "StartIO before Initialize was accepted");
     CHECK(DRV->Initialize(gDriver, Null()) != kAudioHardwareNoError, "Initialize accepted a NULL host");
     CHECK(DRV->Initialize(gDriver, &gHost) == kAudioHardwareNoError, "Initialize failed");
+
+    printf("[publication]\n");
+    if (!TestPublication()) {
+        printf("FAIL: the driver does not publish the output device as expected (%d checks, %d failed)\n", gChecks, gFailures);
+        return 1;
+    }
+    for (int role = 0; role < kRoleCount; ++role) {
+        printf("  %-18s device %u, stream %u\n", kExpectedUID[role], (unsigned)gDevice[role], (unsigned)gStream[role]);
+    }
+    printf("  %-18s controls %u, %u\n", "volume, mute", (unsigned)gControl[kControlVolume], (unsigned)gControl[kControlMute]);
 
     printf("[properties]\n");
     WalkObject(kAudioObjectPlugInObject, kKindPlugIn, kRoleMic, "plug-in");
@@ -2429,10 +4434,20 @@ int main(int argc, char** argv)
     WalkObject(gStream[kRoleMic], kKindStream, kRoleMic, "Mic stream");
     WalkObject(gDevice[kRoleFeed], kKindDevice, kRoleFeed, "Feed device");
     WalkObject(gStream[kRoleFeed], kKindStream, kRoleFeed, "Feed stream");
+    WalkObject(gDevice[kRoleOutput], kKindDevice, kRoleOutput, "output device");
+    WalkObject(gStream[kRoleOutput], kKindStream, kRoleOutput, "output stream");
+    WalkObject(gDevice[kRoleReturn], kKindDevice, kRoleReturn, "Return device");
+    WalkObject(gStream[kRoleReturn], kKindStream, kRoleReturn, "Return stream");
+    WalkObject(gControl[kControlVolume], kKindVolume, kRoleOutput, "volume control");
+    WalkObject(gControl[kControlMute], kKindMute, kRoleOutput, "mute control");
     TestBadObjects();
 
     printf("[layout]\n");
     TestLayout();
+
+    printf("[output device: custom properties, latency, controls]\n");
+    TestOutputProperties();
+    TestControls();
 
     printf("[slot map]\n");
     TestSlotMapProperty();
@@ -2445,16 +4460,35 @@ int main(int argc, char** argv)
     TestLoopback();
     TestClients();
 
+    printf("[io: output device and Return]\n");
+    SlotModel model;
+    SInt64 t = TestOutputRouting(&model);
+    t = TestPreroll(t);
+    t = TestOutputOddities(t);
+    t = TestOutputRestart(t, &model);
+
     printf("[io: concurrency]\n");
     TestConcurrency();
     TestRunBoundaries();
     TestMapSwitching();
+    TestOutputConcurrency(t);
 
     printf("[shutdown]\n");
     StopEverything();
+    StopOutputSide();
     CHECK(atomic_load(&gNotifications) == atomic_load(&gExpectedNotifications), "the host got %d slot map notifications for %d changes",
           atomic_load(&gNotifications), atomic_load(&gExpectedNotifications));
-    CHECK(atomic_load(&gBadNotifications) == 0, "the driver sent %d notifications about something other than the slot map", atomic_load(&gBadNotifications));
+    CHECK(SettleCount(&gAppSlotNotifications, atomic_load(&gExpectedAppSlotNotifications)), "the host got %d app slot notifications, expected %d",
+          atomic_load(&gAppSlotNotifications), atomic_load(&gExpectedAppSlotNotifications));
+    CHECK(SettleCount(&gDeviceListNotifications, atomic_load(&gExpectedDeviceListNotifications)), "the host got %d device list notifications, expected %d",
+          atomic_load(&gDeviceListNotifications), atomic_load(&gExpectedDeviceListNotifications));
+    CHECK(SettleCount(&gConfigRequests, atomic_load(&gExpectedConfigRequests)), "the host got %d configuration change requests, expected %d",
+          atomic_load(&gConfigRequests), atomic_load(&gExpectedConfigRequests));
+    CHECK(atomic_load(&gVolumeNotifications) == atomic_load(&gExpectedVolumeNotifications), "the host got %d volume notifications for %d changes",
+          atomic_load(&gVolumeNotifications), atomic_load(&gExpectedVolumeNotifications));
+    CHECK(atomic_load(&gMuteNotifications) == atomic_load(&gExpectedMuteNotifications), "the host got %d mute notifications for %d changes",
+          atomic_load(&gMuteNotifications), atomic_load(&gExpectedMuteNotifications));
+    CHECK(atomic_load(&gBadNotifications) == 0, "the driver sent %d malformed or unexpected notifications", atomic_load(&gBadNotifications));
     CHECK(atomic_load(&gOtherHostCalls) == 0, "the driver made %d unexpected calls to the host", atomic_load(&gOtherHostCalls));
     CHECK(DRV->Release(gDriver) == 0, "the driver still has references after the last Release");
     CHECK(DRV->Release(gDriver) == 0, "Release below zero misbehaved");

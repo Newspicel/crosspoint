@@ -19,7 +19,7 @@ connects them. Open source, Swift, native.
   device, so dead AirPods fall through to the next one.
 - **System volume**: the Mac's own volume is in the panel, shared with the
   volume keys and headphone controls. Media keys are never intercepted.
-- **Setup guide**: a window that walks through permissions, devices, the
+- **Setup guide**: a window that walks through the driver, devices, the
   virtual mic and the browser extension, with the matrix acting out each
   step.
 - **Keeps the system default where you want it**: optional enforcement of the
@@ -56,25 +56,56 @@ connects them. Open source, Swift, native.
 | BrowserBridge | `Sources/BrowserBridge` | Swift | Local socket server that the browser extension talks to. |
 | CrosspointBridge | `Sources/CrosspointBridge` | Swift CLI | Native messaging host started by the browser, relays to the app. |
 | Crosspoint | `Sources/Crosspoint` | SwiftUI + AppKit | Menu bar item, glass panel, matrix, settings. |
-| Driver | `Driver/` | C | Audio server plug-in: Crosspoint Mic, with a slot per recording process. |
+| Driver | `Driver/` | C | Audio server plug-in: Crosspoint Mic, with a slot per recording process, and the "Crosspoint" output with a slot per playing process. |
 | Extension | `Extension/` | JS (Manifest V3) | Tab list and per-tab volume for Chromium browsers. |
 
 ### Audio path
 
 ```
-app ──process tap──┐                       ┌── output device (IOProc)
-mic ──device IOProc┼─► per-route ring ─────┼── output device
-                   │   (resample + gain)   └── feed slot ─► driver ─► the app
-                                                            that reads that slot
+app ─► "Crosspoint" ─► slot of the Return ─┐                       ┌── output device (IOProc)
+app ─process tap (picked its own device)───┼─► per-route ring ─────┼── output device
+mic ─device IOProc─────────────────────────┘   (resample + gain)   └── feed slot ─► driver ─► the app
+                                                                                     that reads that slot
 ```
 
-- Apps are captured with Core Audio process taps (no injection, no
-  permissions beyond "System Audio Recording"). A managed app's tap is
-  `mutedWhenTapped`, so its original output is silent and we replay it where
-  the matrix says.
-- An app in its default state (100 %, playing only on the system output) is not touched at all: zero added latency. Its tap is only used
-  for the level meter, while the panel is open and level meters are
-  switched on (they are off by default).
+- While Crosspoint runs, the driver's output device "Crosspoint" is the
+  system output, and apps play into it. The driver sees every client's
+  sound before the mix: the moment a process starts playing it gets a
+  stereo slot of the hidden Return device of its own, its sound goes there
+  from the first buffer on, and the app is told at once (a custom property
+  with a change notification). Crosspoint records each slot and plays it
+  where the matrix says. An app without settings of its own, or one not even
+  listed yet, plays on the main output at 100 %.
+- Nothing reaches a speaker without Crosspoint, so nothing is heard in the
+  wrong place while it catches up. Crosspoint starts the outputs first and
+  the Return after them; the Return then reads from where the sound began
+  (up to half a second back) and gives that delay back wherever everything
+  is silent.
+- When nothing plays, nothing runs: no IO on any device, so Core Audio idles
+  and the Mac can sleep. A slot stays recorded for 15 s after its app went
+  quiet, so a run of short sounds does not start and stop it each time.
+- The main output is the real device behind "Crosspoint", and what the panel
+  shows as the system output. A device that becomes the system output by
+  any other way (Control Center, Sound settings, headphones connecting)
+  takes over as the main output, and "Crosspoint" is the system output
+  again. When it disappears, the one used before it takes over. The volume
+  keys move the volume of "Crosspoint", which is handed on to the main
+  output, or applied by Crosspoint on one without a volume of its own. The
+  latency of the main output is reported to the apps, so video stays in
+  sync.
+- The driver offers "Crosspoint" only while the app is registered on the
+  Return. When it quits or crashes, the device disappears and macOS moves to
+  a real output by itself. On a normal quit the main output is made the
+  system output first.
+- Apps that pick an output device themselves (a DAW, a call app set to the
+  headphones) never reach "Crosspoint". Only those are captured with Core
+  Audio process taps, while they play: a managed app's tap is
+  `mutedWhenTapped`, so its original output is silent while it is
+  recorded. Taps need the permission to capture other apps' sound, which is
+  asked for only when such an app has settings of its own: the panel names
+  it and offers both ways out (set it to Crosspoint, or allow capture).
+- The driver is required for apps. Without it the panel offers to install
+  it, and apps play on as macOS sends them.
 - Every route owns a single-writer single-reader ring. While source and
   output run at the same rate and stay in step, the reader copies: every
   sample goes out bit for bit as it came in. When the rates differ or the
@@ -98,6 +129,8 @@ mic ──device IOProc┼─► per-route ring ─────┼── output 
 - macOS has no per-app input setting. Apps left on "Default" follow the
   system default input, which Crosspoint can point at Crosspoint Mic.
 - The driver install needs an admin password once (`Scripts/install-driver.sh`).
+- An app that picks an output device itself bypasses "Crosspoint". The
+  first moment of its sound plays on that device until its tap is recording.
 
 ## Look and layout
 

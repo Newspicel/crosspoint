@@ -25,6 +25,7 @@ enum Snapshot {
         ]
         environment.virtualMic = VirtualMic(feedUID: "CrosspointFeed:0", microphoneUID: "CrosspointMic:0",
                                             name: "Crosspoint Mic", slots: 8)
+        environment.hasOutputDevice = true
         let discordIn = EndpointID.listener("com.hnc.Discord")
         let obsIn = EndpointID.listener("com.obsproject.obs-studio")
         environment.listeners = [ListeningApp(

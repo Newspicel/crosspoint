@@ -113,6 +113,9 @@ final class SinkUnit: @unchecked Sendable {
 
     func start() -> Bool { unit.start() }
 
+    /// IO cycles the device has run so far: zero until it really plays.
+    var cycles: UInt64 { cp_io_cycles(unit.io) }
+
     /// `false` when the device was replaced or changed its sample rate or
     /// buffer size. Routes are cushioned for the buffer they were made
     /// with; a larger one would run them dry on every cycle.
@@ -243,6 +246,26 @@ final class CaptureUnit: @unchecked Sendable {
         self.tap = tap
         self.unit = unit
         inputUID = nil
+        sampleRate = rate
+        bufferFrames = unit.bufferFrames
+    }
+
+    /// Captures one app's pair of channels on the driver's Return: what it
+    /// plays into Crosspoint's output device.
+    init?(id: EndpointID, returnID: AudioObjectID, slot: Int) {
+        guard let unit = IOUnit(deviceID: returnID) else { return nil }
+        let rate = unit.sampleRate
+        guard rate > 0, slot >= 0, (slot + 1) * 2 <= returnID.channelCount(scope: kAudioObjectPropertyScopeInput),
+              let source = cp_source_create()
+        else { return nil }
+        cp_io_set_input_channels(unit.io, UInt32(slot * 2), UInt32(slot * 2 + 1))
+        cp_io_set_source(unit.io, source)
+
+        self.id = id
+        self.source = source
+        self.tap = nil
+        self.unit = unit
+        inputUID = CrosspointDriver.returnUID
         sampleRate = rate
         bufferFrames = unit.bufferFrames
     }

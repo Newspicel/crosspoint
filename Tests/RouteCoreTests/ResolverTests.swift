@@ -58,6 +58,21 @@ private func plan(_ state: RoutingState, _ environment: Environment, _ id: Endpo
         #expect(source?.routes.isEmpty == true)
     }
 
+    /// The platform can hear an app start before it is listed; its routes
+    /// have to be in the plan already.
+    @Test func configuredAppThatIsNotListedStillHasItsRoutes() {
+        let discord = EndpointID.app("com.hnc.Discord")
+        var state = RoutingState()
+        state.toggleRoute(from: discord, kind: .app, to: .device("airpods"))
+        state.toggleRoute(from: discord, kind: .app, to: .primaryOutput)
+        state.updateSource(.app("com.apple.Music")) { $0.lastKnownName = "Music" }   // nothing set: left out
+        let resolved = Resolver.resolve(state: state, environment: environment())
+        let source = resolved.sources.first { $0.id == discord }
+        #expect(source?.managed == true)
+        #expect(source?.routes.map(\.deviceUID) == ["airpods"])
+        #expect(!resolved.sources.contains { $0.id == .app("com.apple.Music") })
+    }
+
     @Test func oneSourceFansOutToSeveralDestinations() {
         var state = RoutingState()
         state.toggleRoute(from: spotify, kind: .app, to: .device("airpods"))

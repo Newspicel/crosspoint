@@ -9,10 +9,53 @@ public enum CrosspointDriver {
     public static let microphoneUID = "CrosspointMic:0"
     /// The hidden device the mixes are written into, two channels per slot.
     public static let feedUID = "CrosspointFeed:0"
+    /// The output device apps play into while Crosspoint runs ("Crosspoint").
+    public static let outputUID = "CrosspointOutput:0"
+    /// The hidden device that hands their sound to Crosspoint, two channels
+    /// per playing app.
+    public static let returnUID = "CrosspointReturn:0"
     /// UID prefix of the private aggregate devices that carry our taps.
     static let tapAggregatePrefix = "Crosspoint-Tap-"
     /// Custom property of the feed device: which process reads which slot.
     static let slotMapSelector: AudioObjectPropertySelector = 0x6370_736C   // 'cpsl'
+    /// Custom property of the output device: which process plays on which
+    /// slot of the Return, and whether it plays right now.
+    static let appSlotsSelector: AudioObjectPropertySelector = 0x6370_616D  // 'cpam'
+    /// Custom property of the output device: the latency Crosspoint adds on
+    /// the way to the real output, in frames, reported to the apps.
+    static let latencySelector: AudioObjectPropertySelector = 0x6370_6C74   // 'cplt'
+
+    static func isOwnDevice(_ uid: String) -> Bool {
+        ["CrosspointMic:", "CrosspointFeed:", "CrosspointOutput:", "CrosspointReturn:"].contains { uid.hasPrefix($0) }
+    }
+
+    /// The processes playing into the output device, each with its slot.
+    static func appSlots(of output: AudioObjectID) -> [BusSlot] {
+        var address = address(appSlotsSelector)
+        var size = UInt32(MemoryLayout<Unmanaged<CFData>?>.size)
+        var value: Unmanaged<CFData>?
+        let status = withUnsafeMutablePointer(to: &value) {
+            AudioObjectGetPropertyData(output, &address, 0, nil, &size, $0)
+        }
+        guard status == noErr, let data = value?.takeRetainedValue() as Data? else { return [] }
+        let numbers = data.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)) }
+        return stride(from: 0, to: numbers.count - 2, by: 3).map {
+            BusSlot(pid: pid_t(numbers[$0]), slot: Int(numbers[$0 + 1]), playing: numbers[$0 + 2] != 0)
+        }
+    }
+
+    /// Tells the apps how late their sound reaches the speaker, so video
+    /// players keep picture and sound together.
+    @discardableResult
+    static func setLatency(_ frames: Int, of output: AudioObjectID) -> Bool {
+        var address = address(latencySelector)
+        var value = NSNumber(value: Int32(clamping: frames)) as CFNumber
+        let status = withUnsafePointer(to: &value) {
+            AudioObjectSetPropertyData(output, &address, 0, nil, UInt32(MemoryLayout<CFNumber>.size), $0)
+        }
+        if status != noErr { log.error("Setting the output latency failed: \(status)") }
+        return status == noErr
+    }
 
     /// Tells the driver which recording process gets which slot. The value
     /// is a list of (pid, slot) pairs of 32-bit integers.
@@ -41,8 +84,10 @@ struct DeviceSnapshot {
     var outputs: [DeviceInfo] = []
     var inputs: [DeviceInfo] = []
     var virtualMic: VirtualMic?
-    /// A driver from before per-app mixes is installed.
+    /// A driver from before per-app mixes or the output device is installed.
     var driverNeedsUpdate = false
+    /// The driver's Return device: there is an output device to offer.
+    var returnID: AudioObjectID?
     var defaultOutputUID: String?
     var defaultInputUID: String?
 }
@@ -56,7 +101,7 @@ enum DeviceCatalog {
                   !uid.hasPrefix(CrosspointDriver.tapAggregatePrefix),
                   id.read(kAudioDevicePropertyDeviceIsAlive, default: UInt32(1)) != 0
             else { continue }
-            let isBus = uid.hasPrefix("CrosspointMic:") || uid.hasPrefix("CrosspointFeed:")
+            let isBus = CrosspointDriver.isOwnDevice(uid)
             var info = DeviceInfo(
                 uid: uid,
                 name: id.readString(kAudioObjectPropertyName) ?? uid,
@@ -65,7 +110,7 @@ enum DeviceCatalog {
                 outputChannels: id.channelCount(scope: kAudioObjectPropertyScopeOutput),
                 sampleRate: id.read(kAudioDevicePropertyNominalSampleRate, default: Float64(48_000)),
                 isCrosspointBus: isBus)
-            // The feed side of a bus is hidden, but be safe if it ever shows up.
+            // Crosspoint's own output is not a place to send anything to.
             if info.outputChannels > 0, !isBus {
                 info.volume = DeviceVolume.volume(of: id).map(Double.init)
                 info.isMuted = DeviceVolume.isMuted(id)
@@ -90,12 +135,19 @@ enum DeviceCatalog {
             }
         }
 
+        // Hidden, so not in the device list.
+        snapshot.returnID = AudioObjectID.device(forUID: CrosspointDriver.returnUID)
+        if snapshot.virtualMic != nil, snapshot.returnID == nil {
+            // From before the output device.
+            snapshot.driverNeedsUpdate = true
+        }
+
         snapshot.defaultOutputUID = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
         snapshot.defaultInputUID = defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
         return snapshot
     }
 
-    private static func defaultDevice(_ selector: AudioObjectPropertySelector) -> String? {
+    static func defaultDevice(_ selector: AudioObjectPropertySelector) -> String? {
         let id = AudioObjectID.system.read(selector, default: AudioObjectID.unknown)
         return id == .unknown ? nil : id.readString(kAudioDevicePropertyDeviceUID)
     }
@@ -180,6 +232,10 @@ enum DeviceVolume {
         for element: AudioObjectPropertyElement in [1, 2] where has(id, kAudioDevicePropertyVolumeScalar, element) {
             write(id, kAudioDevicePropertyVolumeScalar, element, value)
         }
+    }
+
+    static func hasMute(_ id: AudioObjectID) -> Bool {
+        has(id, kAudioDevicePropertyMute)
     }
 
     static func isMuted(_ id: AudioObjectID) -> Bool {

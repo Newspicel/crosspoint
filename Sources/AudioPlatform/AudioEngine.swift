@@ -76,7 +76,50 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// Taps then borrow the default output device as their clock.
     private var tapsNeedClock = false
 
-    public init() {}
+    // The output device ("Crosspoint"), when the driver has one.
+    private var bus: OutputBus?
+    /// The output device while the driver offers it.
+    private var busOutput: AudioObjectID?
+    /// The real output behind it: where an app without settings of its own
+    /// plays, and what the panel shows as the system output.
+    private var mainOutputUID: String?
+    /// Earlier main outputs, newest first, to fall back on.
+    private var mainOutputHistory: [String]
+    private static let mainOutputKey = "MainOutputHistory"
+    /// Set while Crosspoint's output device is the system output, cleared
+    /// on a clean quit. Found set at launch, the last run ended without
+    /// handing the output back, and macOS picked some device on its own.
+    private static let busActiveKey = "OutputDeviceActive"
+    private var recovering: Bool
+    private var markedActive = false
+    /// Who plays into the output device, as the driver last said.
+    private var busSlots: [BusSlot] = []
+    /// What each playing slot of the Return is recorded with.
+    private var slotCaptures: [Int: CaptureUnit] = [:]
+    private var slotLastPlaying: [Int: DispatchTime] = [:]
+    /// Slots whose capture waits for its outputs to start, since when.
+    private var sinkWaits: [Int: DispatchTime] = [:]
+    private var sinkWaitScheduled = false
+    /// Outputs started for a capture that is about to start.
+    private var pendingSinks: Set<String> = []
+    private var busListeners: [PropertyListener] = []
+    /// Apps seen playing straight to a device instead: only they need taps.
+    private var directApps: Set<EndpointID> = []
+    /// The volume both the output device and the main output had when last
+    /// in step.
+    private var mirrored: (uid: String, volume: Float32, muted: Bool)?
+    /// Crosspoint's own gain on the main output, for one without a volume.
+    private var mainGain: Float = 1
+    private var sentLatency: Int?
+    /// The capture of the slot shared by everything the driver could not
+    /// tell apart.
+    private static let sharedSlotID = EndpointID(rawValue: "bus:shared")
+
+    public init() {
+        mainOutputHistory = UserDefaults.standard.stringArray(forKey: Self.mainOutputKey) ?? []
+        recovering = UserDefaults.standard.bool(forKey: Self.busActiveKey)
+        mainOutputUID = mainOutputHistory.first
+    }
 
     // MARK: Public API (any thread)
 
@@ -145,18 +188,27 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
-    /// Sets the device's own volume, the one the volume keys move.
+    /// Sets the device's own volume, the one the volume keys move. For the
+    /// main output without a volume of its own that is Crosspoint's.
     public func setOutputVolume(_ volume: Double, uid: String) {
-        queue.async {
+        queue.async { [self] in
             guard let id = AudioObjectID.device(forUID: uid) else { return }
-            DeviceVolume.setVolume(Float32(volume), of: id)
+            if let output = busOutput, uid == mainOutputUID, DeviceVolume.volume(of: id) == nil {
+                DeviceVolume.setVolume(Float32(volume), of: output)
+            } else {
+                DeviceVolume.setVolume(Float32(volume), of: id)
+            }
         }
     }
 
     public func setOutputMuted(_ muted: Bool, uid: String) {
-        queue.async {
+        queue.async { [self] in
             guard let id = AudioObjectID.device(forUID: uid) else { return }
-            DeviceVolume.setMuted(muted, of: id)
+            if let output = busOutput, uid == mainOutputUID, !DeviceVolume.hasMute(id) {
+                DeviceVolume.setMuted(muted, of: output)
+            } else {
+                DeviceVolume.setMuted(muted, of: id)
+            }
         }
     }
 
@@ -165,19 +217,33 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         queue.async { [self] in refreshEnvironment() }
     }
 
-    /// Makes a connected device the output macOS plays on.
+    /// Makes a connected device the output macOS plays on. With
+    /// Crosspoint's output device in front of it, that is the device behind.
     public func setSystemOutput(uid: String) {
         queue.async { [self] in
             guard !stopped else { return }
-            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
+            if busOutput != nil {
+                setMainOutput(uid)
+                syncVolume()
+                updateLatency()
+            } else {
+                DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
+            }
             scheduleRefresh()
         }
     }
 
-    /// Releases every tap so no app stays muted. Blocks until done.
+    /// Releases every tap so no app stays muted, and gives the system output
+    /// back to the real device. Blocks until done.
     public func shutdown() {
         queue.sync {
             stopped = true
+            restoreSystemOutput()
+            if markedActive { UserDefaults.standard.set(false, forKey: Self.busActiveKey) }
+            slotCaptures.removeAll()
+            busListeners.removeAll()
+            bus = nil
+            busOutput = nil
             meterTimer?.cancel()
             meterTimer = nil
             activityTimer?.cancel()
@@ -206,6 +272,20 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     public func liveReport() -> String {
         queue.sync {
             var lines = ["metering: \(metering ? "on" : "off")"]
+            if busOutput != nil {
+                lines.append("system output: Crosspoint, playing on \(mainOutputUID ?? "nothing")"
+                    + (mainGain != 1 ? ", turned down by Crosspoint to \(Int((mainGain * 100).rounded())) %" : ""))
+                lines.append("carrying \(slotCaptures.count) app(s) from the output device:")
+                for (slot, capture) in slotCaptures.sorted(by: { $0.key < $1.key }) {
+                    let pid = busSlots.first { $0.slot == slot && slot != 0 }.map { " (pid \($0.pid))" } ?? ""
+                    let state = busSlots.contains { $0.slot == slot && $0.playing } ? "playing" : "quiet"
+                    lines.append("  slot \(slot): \(capture.id.rawValue)\(pid), \(state), \(capture.routes.count) route(s)")
+                    lines += capture.routeReport.map { "    " + $0 }
+                }
+            } else {
+                lines.append(bus != nil ? "output device: installed, not offered yet"
+                    : "output device: not installed, apps are not carried")
+            }
             let taps = captures.values.filter { $0.tap != nil }
             lines.append("recording \(taps.count) app(s) through taps:")
             for capture in taps.sorted(by: { $0.id.rawValue < $1.id.rawValue }) {
@@ -261,6 +341,13 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         } else {
             lines.append("Virtual microphone: \(devices.driverNeedsUpdate ? "an older driver is installed" : "driver not loaded")")
         }
+        let output = AudioObjectID.device(forUID: CrosspointDriver.outputUID)
+        lines.append("Crosspoint output: " + (output != nil ? "offered" + (devices.defaultOutputUID == CrosspointDriver.outputUID ? ", the system output" : "")
+            : devices.returnID != nil ? "installed, offered while Crosspoint runs" : "not installed"))
+        if let output {
+            let slots = CrosspointDriver.appSlots(of: output)
+            lines.append("  apps on it: " + (slots.isEmpty ? "none" : slots.map { "pid \($0.pid) slot \($0.slot)\($0.playing ? " playing" : "")" }.joined(separator: ", ")))
+        }
         lines.append("Audio processes (\(ProcessCatalog.processObjects().count) known to the system):")
         for app in catalog.everything() {
             lines.append("  \(app.isPlaying ? "▶" : " ") \(app.name)  <\(app.id.rawValue)>  pids \(app.pids)")
@@ -284,21 +371,40 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         guard !stopped else { return }
         lastActivity = ProcessCatalog.activitySignature()
         let devices = DeviceCatalog.snapshot()
-        defaultOutputUID = devices.defaultOutputUID
+        updateBus(devices)
+        updateMainOutput(devices)
+        // What macOS plays on: the system output, or with Crosspoint's in
+        // front of it, the real device behind that.
+        let systemOutput = busOutput != nil ? mainOutputUID : devices.defaultOutputUID
+        defaultOutputUID = systemOutput
         currentApps = processes.snapshot()
+        updateDirectApps()
         watchProcesses()
         watchVolumes(of: devices.outputIDs)
         watchRunning(devices.outputIDs)
+        if busOutput != nil {
+            syncVolume()
+            updateLatency()
+        }
 
         var environment = Environment()
         environment.outputs = devices.outputs
+        if let output = busOutput, let index = environment.outputs.firstIndex(where: { $0.uid == systemOutput }),
+           environment.outputs[index].volume == nil {
+            // Turned down by Crosspoint: the panel shows and moves that volume.
+            environment.outputs[index].volume = Double(DeviceVolume.volume(of: output) ?? 1)
+            environment.outputs[index].isMuted = DeviceVolume.isMuted(output)
+        }
         environment.inputs = devices.inputs
         environment.virtualMic = devices.virtualMic
         environment.driverNeedsUpdate = devices.driverNeedsUpdate
         environment.listeners = updateListeners(devices.virtualMic)
-        environment.defaultOutputUID = devices.defaultOutputUID
+        environment.defaultOutputUID = systemOutput
         environment.defaultInputUID = devices.defaultInputUID
-        environment.apps = currentApps.map { AppDescriptor(id: $0.id, name: $0.name, isPlaying: $0.isPlaying) }
+        environment.hasOutputDevice = busOutput != nil
+        environment.apps = currentApps.map {
+            AppDescriptor(id: $0.id, name: $0.name, isPlaying: $0.isPlaying, playsDirect: directApps.contains($0.id))
+        }
 
         let apps = currentApps
         DispatchQueue.main.async { [self] in
@@ -396,6 +502,18 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 captures[id] = nil
             }
         }
+        for (slot, capture) in slotCaptures where !capture.isCurrent { slotCaptures[slot] = nil }
+
+        // The priority list picks the real output behind Crosspoint's own.
+        if busOutput != nil, let uid = plan.desiredDefaultOutputUID, uid != mainOutputUID,
+           AudioObjectID.device(forUID: uid) != nil {
+            setMainOutput(uid)
+            syncVolume()
+            updateLatency()
+            scheduleRefresh()   // the panel shows the new one
+        }
+
+        if let output = busOutput { busSlots = CrosspointDriver.appSlots(of: output) }
 
         var wanted: [EndpointID: SourcePlan] = [:]
         // Managed apps with a tap but no capture running on it.
@@ -405,7 +523,11 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         for source in plan.sources {
             switch source.kind {
             case .app:
-                guard canCapture, let app = appsByID[source.id], !app.objectIDs.isEmpty else { continue }
+                // Apps play into Crosspoint's output device and are carried
+                // below. Only one that plays straight to a device of its own
+                // choice needs a tap.
+                guard busOutput != nil, directApps.contains(source.id), canCapture,
+                      let app = appsByID[source.id], !app.objectIDs.isEmpty else { continue }
                 if app.isPlaying { lastPlaying[source.id] = now }
                 let metered = metering && app.isPlaying
                 if !source.managed {
@@ -426,15 +548,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 if source.managed, MicrophonePermission.status == .authorized { wanted[source.id] = source }
             }
         }
-
         lastPlaying = lastPlaying.filter { appsByID[$0.key] != nil }
-        if let graceEnds, !graceCheckScheduled {
-            graceCheckScheduled = true
-            queue.asyncAfter(deadline: graceEnds + .milliseconds(50)) { [self] in
-                graceCheckScheduled = false
-                reconcile()
-            }
-        }
 
         for (id, capture) in captures where wanted[id] == nil {
             // Keep the tap of a managed app, so it can come back quickly.
@@ -445,34 +559,52 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
 
         for (id, source) in wanted {
             guard let capture = ensureCapture(for: source, app: appsByID[id]) else { continue }
-            capture.setChannelMode(source.channelMode)
-            // A route to a listening app is told apart by the app, since
-            // all of them share the feed device.
-            var targets: [String: RoutePlan] = [:]
-            for route in source.routes { targets[route.listener?.rawValue ?? route.deviceUID] = route }
-            for key in capture.routes.keys where targets[key] == nil { capture.disconnect(key) }
-            for (key, route) in targets {
-                if let sink = ensureSink(key: key, route: route) {
-                    capture.connect(to: sink, gain: route.gain)
-                } else {
-                    capture.disconnect(key)
-                }
+            connect(capture, to: source.routes, channelMode: source.channelMode)
+        }
+
+        if let busGrace = reconcileBus(now: now) { graceEnds = min(graceEnds ?? .distantFuture, busGrace) }
+        if let graceEnds, !graceCheckScheduled {
+            graceCheckScheduled = true
+            queue.asyncAfter(deadline: graceEnds + .milliseconds(50)) { [self] in
+                graceCheckScheduled = false
+                reconcile()
             }
         }
 
         // Stop devices nothing plays into any more.
-        let used = Set(captures.values.flatMap { $0.routes.keys })
+        var used = Set(captures.values.flatMap { $0.routes.keys })
+        used.formUnion(slotCaptures.values.flatMap { $0.routes.keys })
+        used.formUnion(pendingSinks)
         for key in sinks.keys where !used.contains(key) { removeSink(key) }
 
         watchSampleRates()
 
-        if let uid = plan.desiredDefaultOutputUID {
+        // With Crosspoint's output as the system output, the list picks
+        // the device behind it instead (above).
+        if busOutput == nil, let uid = plan.desiredDefaultOutputUID {
             DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
         }
         if let uid = plan.desiredDefaultInputUID {
             DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultInputDevice, uid: uid)
         }
         updateLocks()
+    }
+
+    /// Sends a capture where its routes say, and nowhere else.
+    private func connect(_ capture: CaptureUnit, to routes: [RoutePlan], channelMode: ChannelMode) {
+        capture.setChannelMode(channelMode)
+        // A route to a listening app is told apart by the app, since all of
+        // them share the feed device.
+        var targets: [String: RoutePlan] = [:]
+        for route in routes { targets[route.listener?.rawValue ?? route.deviceUID] = route }
+        for key in capture.routes.keys where targets[key] == nil { capture.disconnect(key) }
+        for (key, route) in targets {
+            if let sink = ensureSink(key: key, route: route) {
+                capture.connect(to: sink, gain: route.gain * (key == mainOutputUID && busOutput != nil ? mainGain : 1))
+            } else {
+                capture.disconnect(key)
+            }
+        }
     }
 
     /// Holds the switched-off devices so nothing else can open them, and
@@ -647,6 +779,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
 
     private func removeSink(_ key: String) {
         for capture in captures.values { capture.disconnect(key) }
+        for capture in slotCaptures.values { capture.disconnect(key) }
         sinks[key] = nil
     }
 
@@ -657,6 +790,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private func watchSampleRates() {
         var devices = Set(sinks.values.map(\.unit.deviceID))
         devices.formUnion(captures.values.map(\.unit.deviceID))
+        devices.formUnion(slotCaptures.values.map(\.unit.deviceID))
         rateListeners = rateListeners.filter { devices.contains($0.key) }
         for device in devices where rateListeners[device] == nil {
             rateListeners[device] = [kAudioDevicePropertyNominalSampleRate,
@@ -668,11 +802,280 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
     }
 
+    // MARK: Output device
+
+    /// Registers on the driver's Return while there is one, which makes the
+    /// driver offer its output device, and follows that device.
+    private func updateBus(_ devices: DeviceSnapshot) {
+        if let returnID = devices.returnID {
+            if bus?.returnID != returnID {
+                slotCaptures.removeAll()
+                bus = nil
+                bus = OutputBus(returnID: returnID)
+            }
+        } else if bus != nil {
+            slotCaptures.removeAll()
+            bus = nil
+        }
+        let output = bus?.outputID
+        guard output != busOutput else { return }
+        busOutput = output
+        slotCaptures.removeAll()
+        busSlots = []
+        mirrored = nil
+        mainGain = 1
+        sentLatency = nil
+        busListeners = []
+        guard let output else { return }
+        // A process that starts playing is announced at once: it gets its
+        // route before it has played much more than its first buffer.
+        for selector in [CrosspointDriver.appSlotsSelector, kAudioDevicePropertyDeviceIsRunningSomewhere] {
+            if let listener = PropertyListener(object: output, selector: selector, queue: queue,
+                                               handler: { [weak self] in self?.refreshEnvironment() }) {
+                busListeners.append(listener)
+            }
+        }
+        for (selector, element) in DeviceVolume.watched {
+            if let listener = PropertyListener(object: output, selector: selector, scope: kAudioObjectPropertyScopeOutput,
+                                               element: element, queue: queue, handler: { [weak self] in
+                                                   self?.busVolumeChanged()
+                                               }) {
+                busListeners.append(listener)
+            }
+        }
+    }
+
+    /// Keeps Crosspoint's output device the system output and decides which
+    /// real device it plays on. A real device that becomes the system output
+    /// (headphones connecting, a pick in Control Center or System Settings)
+    /// takes over as that device, as it would have taken over from macOS.
+    private func updateMainOutput(_ devices: DeviceSnapshot) {
+        guard busOutput != nil else { return }
+        let outputs = devices.outputs.map(\.uid)
+        if let current = devices.defaultOutputUID, current != CrosspointDriver.outputUID, outputs.contains(current) {
+            // After a crash, macOS fell back to a device of its choosing: the
+            // one played on before stays, if it is still there.
+            if !(recovering && mainOutputUID.map(outputs.contains) == true) {
+                setMainOutput(current)
+            }
+        }
+        recovering = false
+        if !markedActive {
+            markedActive = true
+            UserDefaults.standard.set(true, forKey: Self.busActiveKey)
+        }
+        if mainOutputUID.map({ !outputs.contains($0) }) ?? true {
+            // Gone: the one used before it, else the Mac's own speakers.
+            let fallback = mainOutputHistory.first(where: outputs.contains)
+                ?? devices.outputs.first(where: { $0.kind == .builtIn })?.uid ?? outputs.first
+            if let fallback { setMainOutput(fallback) }
+        }
+        guard let main = mainOutputUID else { return }
+        if devices.defaultOutputUID != CrosspointDriver.outputUID {
+            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: CrosspointDriver.outputUID)
+        }
+        // Alert sounds go through Crosspoint too if they went to that device.
+        if DeviceCatalog.defaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice) == main {
+            DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultSystemOutputDevice, uid: CrosspointDriver.outputUID)
+        }
+    }
+
+    private func setMainOutput(_ uid: String) {
+        guard uid != CrosspointDriver.outputUID else { return }
+        if mainOutputUID != uid {
+            mainOutputUID = uid
+            mirrored = nil
+            sentLatency = nil
+        }
+        guard mainOutputHistory.first != uid else { return }
+        mainOutputHistory = [uid] + mainOutputHistory.filter { $0 != uid }.prefix(9)
+        UserDefaults.standard.set(mainOutputHistory, forKey: Self.mainOutputKey)
+    }
+
+    /// Hands the system output back to the real device, so macOS plays on
+    /// without Crosspoint.
+    private func restoreSystemOutput() {
+        guard busOutput != nil, let main = mainOutputUID, AudioObjectID.device(forUID: main) != nil else { return }
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice]
+        where DeviceCatalog.defaultDevice(selector) == CrosspointDriver.outputUID {
+            DeviceCatalog.setDefault(selector, uid: main)
+        }
+    }
+
+    private func busVolumeChanged() {
+        guard !stopped else { return }
+        let gain = mainGain
+        syncVolume()
+        if mainGain != gain { reconcile() }
+        scheduleRefresh()
+    }
+
+    /// The volume keys move the volume of Crosspoint's output device; the
+    /// real device behind it has to follow, and the other way round for its
+    /// own buttons and the panel. Whichever of the two changed since they
+    /// were last in step wins. A real device without a volume of its own is
+    /// turned down by Crosspoint instead.
+    private func syncVolume() {
+        guard let output = busOutput, let uid = mainOutputUID, let main = AudioObjectID.device(forUID: uid) else { return }
+        let busVolume = DeviceVolume.volume(of: output) ?? 1
+        let busMuted = DeviceVolume.isMuted(output)
+        guard let mainVolume = DeviceVolume.volume(of: main) else {
+            mirrored = (uid, busVolume, busMuted)
+            // The same curve the driver shows in decibels.
+            mainGain = busMuted ? 0 : busVolume * busVolume
+            return
+        }
+        let canMute = DeviceVolume.hasMute(main)
+        let mainMuted = canMute ? DeviceVolume.isMuted(main) : busMuted
+        if let last = mirrored, last.uid == uid, abs(busVolume - last.volume) > 0.001 || busMuted != last.muted {
+            if abs(busVolume - mainVolume) > 0.001 { DeviceVolume.setVolume(busVolume, of: main) }
+            if canMute, busMuted != mainMuted { DeviceVolume.setMuted(busMuted, of: main) }
+            mirrored = (uid, busVolume, busMuted)
+        } else {
+            if abs(busVolume - mainVolume) > 0.001 { DeviceVolume.setVolume(mainVolume, of: output) }
+            if mainMuted != busMuted { DeviceVolume.setMuted(mainMuted, of: output) }
+            mirrored = (uid, mainVolume, mainMuted)
+        }
+        mainGain = !canMute && busMuted ? 0 : 1
+    }
+
+    /// Tells the apps how late their sound reaches the real output: its own
+    /// latency plus what Crosspoint adds on the way (a buffer of the Return
+    /// and the cushion of a route).
+    private func updateLatency() {
+        guard let output = busOutput, let bus, let uid = mainOutputUID,
+              let main = AudioObjectID.device(forUID: uid) else { return }
+        let scope = kAudioObjectPropertyScopeOutput
+        let rate = main.read(kAudioDevicePropertyNominalSampleRate, default: Float64(48_000))
+        let buffer = Double(main.read(kAudioDevicePropertyBufferFrameSize, default: UInt32(512)))
+        var frames = Double(main.read(kAudioDevicePropertyLatency, scope: scope, default: UInt32(0)))
+            + Double(main.read(kAudioDevicePropertySafetyOffset, scope: scope, default: UInt32(0)))
+            + 2 * buffer
+        if let stream = main.readArray(kAudioDevicePropertyStreams, scope: scope, of: AudioObjectID.self).first {
+            frames += Double(stream.read(kAudioStreamPropertyLatency, default: UInt32(0)))
+        }
+        let busRate = output.read(kAudioDevicePropertyNominalSampleRate, default: Float64(48_000))
+        if rate > 0 { frames *= busRate / rate }
+        frames += 2 * Double(bus.returnID.read(kAudioDevicePropertyBufferFrameSize, default: UInt32(512))) + busRate * 0.005
+        let latency = Int(frames.rounded())
+        guard latency != sentLatency else { return }
+        if CrosspointDriver.setLatency(latency, of: output) { sentLatency = latency }
+    }
+
+    /// Notes which apps play straight to a device instead of into
+    /// Crosspoint's output. One stays on the list while it is quiet, until
+    /// it is heard on the output device instead.
+    private func updateDirectApps() {
+        guard let output = busOutput else {
+            directApps.removeAll()
+            return
+        }
+        busSlots = CrosspointDriver.appSlots(of: output)
+        let players = Set(busSlots.filter(\.playing).map(\.pid))
+        let present = Set(currentApps.map(\.id))
+        directApps = directApps.filter(present.contains)
+        for app in currentApps {
+            if playsIntoBus(app, players: players) {
+                directApps.remove(app.id)
+            } else if app.isPlaying {
+                directApps.insert(app.id)
+            }
+        }
+    }
+
+    /// Whether an app plays into Crosspoint's output device rather than
+    /// straight to a device.
+    private func playsIntoBus(_ app: AudioApp, players: Set<pid_t>) -> Bool {
+        if app.pids.contains(where: players.contains) { return true }
+        guard let output = busOutput else { return false }
+        return app.objectIDs.contains {
+            $0.readArray(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput, of: AudioObjectID.self)
+                .contains(output)
+        }
+    }
+
+    /// One capture for every slot of the Return that carries sound. Each
+    /// goes where its app's row says; an app without settings of its own, or
+    /// one that is not even listed yet, plays on the main output, as it would
+    /// without Crosspoint. Returns when a quiet slot's grace runs out.
+    private func reconcileBus(now: DispatchTime) -> DispatchTime? {
+        pendingSinks.removeAll()
+        guard let bus, let output = busOutput else {
+            slotCaptures.removeAll()
+            return nil
+        }
+        let running = output.read(kAudioDevicePropertyDeviceIsRunningSomewhere, default: UInt32(0)) != 0
+        var live = Set(busSlots.filter(\.playing).map(\.slot))
+        // Whoever the driver could not tell apart.
+        if running { live.insert(0) }
+        for slot in live { slotLastPlaying[slot] = now }
+        var wanted = live
+        var graceEnds: DispatchTime?
+        for slot in slotCaptures.keys where !live.contains(slot) {
+            // Went quiet a moment ago: keep it ready for a while.
+            if let last = slotLastPlaying[slot], now < last + idleGrace {
+                wanted.insert(slot)
+                graceEnds = min(graceEnds ?? .distantFuture, last + idleGrace)
+            }
+        }
+        for slot in slotCaptures.keys where !wanted.contains(slot) { slotCaptures[slot] = nil }
+        slotLastPlaying = slotLastPlaying.filter { wanted.contains($0.key) }
+        sinkWaits = sinkWaits.filter { wanted.contains($0.key) }
+
+        let sources = Dictionary(plan.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var waiting = false
+        for slot in wanted.sorted() where slot < bus.slotCount {
+            let pid = slot == 0 ? nil : busSlots.first(where: { $0.slot == slot })?.pid
+            let id = pid.flatMap { processes.appID(forPID: $0) } ?? Self.sharedSlotID
+            let source = sources[id]
+            let routes: [RoutePlan] = if let source, source.managed {
+                source.routes
+            } else {
+                mainOutputUID.map { [RoutePlan(deviceUID: $0, gain: 1)] } ?? []
+            }
+            if let capture = slotCaptures[slot], capture.id != id {
+                slotCaptures[slot] = nil    // the slot went to another app
+            }
+            if slotCaptures[slot] == nil {
+                // Start the outputs first. The driver keeps what the app plays
+                // until the Return starts, a route only a moment of it.
+                let outputs = routes.compactMap { ensureSink(key: $0.listener?.rawValue ?? $0.deviceUID, route: $0) }
+                pendingSinks.formUnion(outputs.map(\.key))
+                let since = sinkWaits[slot] ?? now
+                if outputs.contains(where: { $0.cycles == 0 }), now < since + .milliseconds(400) {
+                    sinkWaits[slot] = since
+                    waiting = true
+                    continue
+                }
+                sinkWaits[slot] = nil
+                guard let capture = CaptureUnit(id: id, returnID: bus.returnID, slot: slot) else { continue }
+                // Routes first, so the first cycle already has somewhere to go.
+                connect(capture, to: routes, channelMode: source?.channelMode ?? .stereo)
+                guard capture.start() else { continue }
+                slotCaptures[slot] = capture
+            }
+            if let capture = slotCaptures[slot] {
+                connect(capture, to: routes, channelMode: source?.channelMode ?? .stereo)
+            }
+        }
+        if waiting, !sinkWaitScheduled {
+            sinkWaitScheduled = true
+            queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in
+                sinkWaitScheduled = false
+                reconcile()
+            }
+        }
+        return graceEnds
+    }
+
     // MARK: Meters
 
     private func publishLevels() {
         var levels = Levels()
         for (id, capture) in captures { levels.sources[id] = capture.peak }
+        for capture in slotCaptures.values {
+            levels.sources[capture.id] = max(levels.sources[capture.id] ?? 0, capture.peak)
+        }
         for (key, sink) in sinks { levels.devices[key] = cp_sink_take_peak(sink.sink) }
         DispatchQueue.main.async { [self] in
             self.levels = levels

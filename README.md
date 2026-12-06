@@ -15,6 +15,9 @@ output is a column. Put a pin where two should meet.
 - **Send sound into other apps.** Pick "Crosspoint Mic" as the microphone in
   Discord, OBS or a call. That app gets its own column and hears only what
   you pin to it.
+- **Nothing slips out, nothing runs idle.** Apps play into Crosspoint's own
+  output device, which hands each one over from its very first sound. When
+  nothing plays, nothing runs, and the Mac sleeps as it should.
 - **Follow your devices.** Pins on the system output move with macOS when
   headphones connect or run out of battery. A priority list can keep macOS
   on the device you prefer.
@@ -48,8 +51,9 @@ Scripts/build-app.sh
 open build/Crosspoint.app
 ```
 
-A setup guide walks through permissions, your devices, the Crosspoint Mic
-driver and the browser extension.
+A setup guide walks through the Crosspoint driver (the output apps play
+into, and Crosspoint Mic), your devices and the browser extension. The
+driver asks for your password once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/setup-dark.png">
@@ -69,6 +73,10 @@ again after every rebuild.
 - macOS exposes audio per app, not per window. Browser tabs get volume and
   mute, not their own routing.
 - An app cannot be handed sound directly. It has to record Crosspoint Mic.
+- An app that is set to a particular output device in its own settings
+  bypasses Crosspoint's output. Set it to "Crosspoint", or allow audio capture
+  when the panel asks: then it is recorded, but its first moment of sound
+  plays on that device.
 - Conversation Awareness and Spatial Audio of AirPods are reserved for
   Apple's own apps.
 

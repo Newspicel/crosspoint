@@ -4,12 +4,12 @@ import SwiftUI
 
 /// The steps of the setup guide, in the order they are shown.
 enum SetupStep: Int, CaseIterable {
-    case welcome, capture, devices, virtualMic, browsers, done
+    case welcome, driver, devices, virtualMic, browsers, done
 
     var title: String {
         switch self {
         case .welcome: "Send any sound anywhere"
-        case .capture: "Let Crosspoint hear your apps"
+        case .driver: "Let your apps play through Crosspoint"
         case .devices: "Choose your devices"
         case .virtualMic: "Send sound into other apps"
         case .browsers: "A volume for every browser tab"
@@ -21,8 +21,8 @@ enum SetupStep: Int, CaseIterable {
         switch self {
         case .welcome:
             "Every app and microphone is a row, every output is a column. Put a pin where two should meet, and take it out to separate them."
-        case .capture:
-            "macOS asks once before an app may capture the sound of others. Until then Crosspoint can list your apps, but not change their volume or send them anywhere."
+        case .driver:
+            "Crosspoint brings an output of its own. Apps play into it, so Crosspoint can set their volume and send them anywhere from their very first sound, and nothing runs while nothing plays. Installing it asks for your password once."
         case .devices:
             "Drag them into the order you prefer and switch off the ones you never want, like a monitor's speakers or a microphone no app should ever hear. A switched-off device is closed to every other app as well."
         case .virtualMic:
@@ -107,7 +107,7 @@ struct SetupView: View {
 
                 switch step {
                 case .welcome: EmptyView()
-                case .capture: captureControls
+                case .driver: driverControls
                 case .devices: deviceControls
                 case .virtualMic: virtualMicControls
                 case .browsers: browserControls
@@ -129,22 +129,34 @@ struct SetupView: View {
         .scrollEdgeEffectHidden()
     }
 
-    private var captureControls: some View {
-        SetupGroup {
-            SetupRow(title: "Sound of your apps",
-                     detail: model.capturePermission == .denied
-                        ? "Turned off. Switch it on under Privacy & Security, System Audio Recording Only."
-                        : "Needed for app volume, routing and meters.",
-                     done: model.capturePermission == .authorized) {
-                switch model.capturePermission {
-                case .authorized: EmptyView()
-                case .denied:
-                    Button("Open Privacy Settings") { openPrivacy("Privacy_AudioCapture") }
-                default:
-                    Button("Allow audio capture") { model.requestCapturePermission() }
-                        .buttonStyle(.borderedProminent)
+    /// The driver: the output apps play into, and Crosspoint Mic.
+    private var driverRow: some View {
+        SetupRow(title: !driverInstalled ? "Crosspoint driver"
+                    : model.driverNeedsUpdate ? "An older driver is installed"
+                    : model.hasOutputDevice ? "The driver is installed"
+                    : "Installed, waiting for audio to restart",
+                 detail: driverInstalled && !model.driverNeedsUpdate
+                    ? "Apps play through Crosspoint, and Crosspoint Mic is there for every app."
+                    : "Asks for your password. Sound pauses for a second while audio restarts.",
+                 done: driverInstalled && !model.driverNeedsUpdate && model.hasOutputDevice) {
+            if !driverInstalled || model.driverNeedsUpdate {
+                Button(installingDriver ? "Installing…" : (model.driverNeedsUpdate ? "Update driver…" : "Install driver…")) {
+                    installingDriver = true
+                    Task {
+                        message = await SystemIntegration.installDriver()
+                        driverInstalled = SystemIntegration.isDriverInstalled
+                        installingDriver = false
+                    }
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(installingDriver || SystemIntegration.bundledDriver == nil)
             }
+        }
+    }
+
+    private var driverControls: some View {
+        SetupGroup {
+            driverRow
             RowDivider()
             SetupRow(title: "Microphones",
                      detail: "Only needed when you pin a microphone somewhere. You can allow it later.",
@@ -174,30 +186,9 @@ struct SetupView: View {
 
     private var virtualMicControls: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SetupGroup {
-                SetupRow(title: !driverInstalled ? "Crosspoint Mic driver"
-                            : model.driverNeedsUpdate ? "An older driver is installed"
-                            : model.hasVirtualMicrophones ? "Crosspoint Mic is installed"
-                            : "Installed, waiting for audio to restart",
-                         detail: driverInstalled && !model.driverNeedsUpdate
-                            ? "It shows up as an input in every app."
-                            : "Asks for your password. Sound pauses for a second while audio restarts.",
-                         done: driverInstalled && model.hasVirtualMicrophones) {
-                    if !driverInstalled || model.driverNeedsUpdate {
-                        Button(installingDriver ? "Installing…" : (model.driverNeedsUpdate ? "Update driver…" : "Install driver…")) {
-                            installingDriver = true
-                            Task {
-                                message = await SystemIntegration.installDriver()
-                                driverInstalled = SystemIntegration.isDriverInstalled
-                                installingDriver = false
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(installingDriver || SystemIntegration.bundledDriver == nil)
-                    }
-                }
-            }
-            if driverInstalled {
+            if !driverInstalled || model.driverNeedsUpdate {
+                SetupGroup { driverRow }
+            } else {
                 SetupGroup(title: "How apps find it") {
                     ToggleRow(title: "Use Crosspoint Mic as the system input",
                               detail: "Apps set to \"Default\" then record it without any change. Leave it off to choose Crosspoint Mic in each app's own audio settings instead.",
@@ -282,12 +273,8 @@ struct SetupView: View {
     private var doneControls: some View {
         VStack(alignment: .leading, spacing: 12) {
             SetupGroup {
-                SetupRow(title: "App volume and routing",
-                         detail: model.capturePermission == .authorized ? "Allowed" : "Not allowed yet",
-                         done: model.capturePermission == .authorized) { EmptyView() }
-                RowDivider()
-                SetupRow(title: "Crosspoint Mic",
-                         detail: driverInstalled ? "Installed" : "Not installed. You can add it later in Settings.",
+                SetupRow(title: "App volume, routing and Crosspoint Mic",
+                         detail: driverInstalled ? "The driver is installed" : "The driver is not installed. You can add it later in Settings.",
                          done: driverInstalled) { EmptyView() }
                 RowDivider()
                 SetupRow(title: "Browser tabs",
@@ -348,9 +335,9 @@ struct SetupView: View {
     private var primaryTitle: String {
         switch step {
         case .welcome: "Set up Crosspoint"
-        case .capture: model.capturePermission == .authorized ? "Continue" : "Continue without it"
+        case .driver: driverInstalled && !model.driverNeedsUpdate ? "Continue" : "Continue without it"
         case .devices: "Continue"
-        case .virtualMic: driverInstalled ? "Continue" : "Skip for now"
+        case .virtualMic: "Continue"
         case .browsers: browsers.contains(where: model.isConnected) || browsers.isEmpty ? "Continue" : "Skip for now"
         case .done: "Open the matrix"
         }
@@ -476,7 +463,7 @@ private struct MatrixSketch: View {
             Spec(rows: ["music.note", "gamecontroller.fill", "mic.fill"],
                  columns: ["headphones", "hifispeaker.fill", "mic.badge.plus"],
                  pins: [(0, 0), (1, 0), (0, 1), (1, 2), (2, 2)])
-        case .capture:
+        case .driver:
             Spec(rows: ["music.note", "gamecontroller.fill", "message.fill"],
                  columns: ["headphones", "hifispeaker.fill"],
                  pins: [(0, 0), (1, 0), (2, 0)])

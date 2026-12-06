@@ -125,9 +125,9 @@ struct SettingsView: View {
     }
 
     private var virtualMicrophones: some View {
-        SettingsGroup(title: "Crosspoint Mic",
-                      note: "A microphone every app can pick. Each app that records it gets its own column in the matrix and hears only what you pin there. Installing asks for your password and restarts audio for a second.") {
-            StatusRow(title: driverTitle, good: driverInstalled && model.hasVirtualMicrophones) {
+        SettingsGroup(title: "Crosspoint driver",
+                      note: "Brings the output apps play into, so Crosspoint can set their volume and route them, and Crosspoint Mic, a microphone every app can pick: each app that records it gets its own column and hears only what you pin there. Installing asks for your password and restarts audio for a second.") {
+            StatusRow(title: driverTitle, good: driverInstalled && model.hasOutputDevice) {
                 if driverInstalled {
                     if model.driverNeedsUpdate {
                         Button("Update…") { runDriver(install: true) }
@@ -151,7 +151,7 @@ struct SettingsView: View {
     private var driverTitle: String {
         if !driverInstalled { return "Driver not installed" }
         if model.driverNeedsUpdate { return "An older driver is installed" }
-        return model.hasVirtualMicrophones ? "Driver installed" : "Driver installed, waiting for audio restart"
+        return model.hasOutputDevice ? "Driver installed" : "Driver installed, waiting for audio restart"
     }
 
     private func runDriver(install: Bool) {
@@ -200,7 +200,7 @@ struct SettingsView: View {
 
     private var permissions: some View {
         SettingsGroup(title: "Permissions") {
-            StatusRow(title: "Capture audio of other apps", good: model.capturePermission == .authorized) {
+            StatusRow(title: "Capture apps that play to a device of their own", good: model.capturePermission == .authorized) {
                 permissionAction(model.capturePermission, request: model.requestCapturePermission,
                                  pane: "Privacy_AudioCapture")
             }

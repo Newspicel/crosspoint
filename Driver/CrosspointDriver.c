@@ -1,27 +1,49 @@
 // CrosspointDriver.c
 //
-// Crosspoint virtual microphone driver: a user-space HAL audio driver
-// (AudioServerPlugIn) written against <CoreAudio/AudioServerPlugIn.h>.
+// Crosspoint's audio driver: a user-space HAL audio driver (AudioServerPlugIn) written against
+// <CoreAudio/AudioServerPlugIn.h>.
 //
-// The driver publishes a pair of devices that share one clock and one ring buffer:
+// It publishes two pairs of devices. The devices of a pair share one clock and one ring buffer, a
+// "loop": whatever the writing device stores for sample time T is what the reading device delivers
+// for sample time T. Both devices of a pair report the same timeline, so the ring is indexed
+// directly by sample time and needs no read/write cursors.
 //
-//   "Crosspoint Mic"       visible, one stereo input stream    <- what Discord/OBS record
-//   "Crosspoint Mic Feed"  hidden,  one 16-channel output stream <- what the Crosspoint app plays into
+// The microphone pair carries sound from Crosspoint into other apps:
 //
-// The Feed's 16 channels are kSlotCount stereo "slots": slot s is channels 2s and 2s+1. Every
-// process that records from the Mic hears exactly one slot, chosen by the slot map, a custom
-// property on the Feed that the app sets (process ID -> slot). That is how one microphone gives
-// each recording app its own mix. A process without a slot hears silence.
+//   "Crosspoint Mic"       visible, one stereo input stream       <- what Discord/OBS record
+//   "Crosspoint Mic Feed"  hidden,  one 16-channel output stream  <- what the Crosspoint app plays into
 //
-// Whatever is written to a slot at sample time T is what the Mic delivers to that slot's clients
-// for sample time T. Both devices report the same timeline, so the ring is indexed directly by
-// sample time and needs no read/write cursors.
+//   The Feed's 16 channels are kSlotCount stereo "slots": slot s is channels 2s and 2s+1. Every
+//   process that records from the Mic hears exactly one slot, chosen by the slot map, a custom
+//   property on the Feed that the app sets (process ID -> slot). That is how one microphone gives
+//   each recording app its own mix. A process without a slot hears silence.
+//
+// The output pair carries sound from other apps into Crosspoint:
+//
+//   "Crosspoint"           visible, one stereo output stream      <- the system output apps play into
+//   "Crosspoint Return"    hidden,  one 32-channel input stream   <- what the Crosspoint app records
+//
+//   The driver sees every client's sound before the mix (the ProcessOutput operation) and keeps
+//   the processes apart: the moment a process starts playing it gets a stereo slot of the Return
+//   of its own, and its sound goes there from its first buffer on. Slot 0 is shared by everything
+//   that finds no slot of its own. Which process plays on which slot is a read-only custom property
+//   of the output device, and a change of it is announced, so the app learns about a new player at
+//   once. The app records the Return and sends each slot wherever its app should be heard.
+//
+//   The output device exists only while somebody (the Crosspoint app) is a client of the Return.
+//   Without the app nobody would carry its sound anywhere, so then macOS should not offer it, and
+//   if it was the system output macOS moves on to another one by itself.
+//
+//   The output device has a volume and a mute control for the volume keys. The driver does not
+//   apply them: the app hands them on to the device the sound really plays on.
 //
 // SPDX-License-Identifier: MIT
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -33,28 +55,54 @@
 //==================================================================================================
 
 enum {
+    // The microphone pair.
     kSlotCount           = 8,
     kMicChannelCount     = 2,
     kFeedChannelCount    = kSlotCount * kMicChannelCount,
+    // The output pair. Slot 0 is shared by every process without a slot of its own.
+    kAppSlotCount        = 16,
+    kOutputChannelCount  = 2,
+    kReturnChannelCount  = kAppSlotCount * kOutputChannelCount,
+    kMaxChannelCount     = kReturnChannelCount,
     kMicBytesPerFrame    = kMicChannelCount * (int)sizeof(Float32),
-    kFeedBytesPerFrame   = kFeedChannelCount * (int)sizeof(Float32),
     // Frames between two zero time stamps. The header requires at least 10923.
     kZeroTimeStampPeriod = 16384,
     // 65536 frames, about 1.37 s at 48 kHz.
     kRingFrames          = 4 * kZeroTimeStampPeriod,
     // Mic clients (recording processes) the driver can tell apart; further ones hear silence.
     kMaxClients          = 64,
+    // Clients of the output device the driver can tell apart; further ones play on slot 0.
+    kMaxOutputClients    = 256,
+    // Clients of the Return that are counted; the output device exists while there is one.
+    kMaxReturnClients    = 32,
     // Entries the slot map can hold.
     kMaxSlotMapEntries   = 64,
     // How often a realtime slot lookup is retried when the map is replaced underneath it.
-    kSlotLookupAttempts  = 4
+    kSlotLookupAttempts  = 4,
+    // How far back the Return reads when it starts after the apps did, so that nothing they
+    // played in the meantime is lost: half a second.
+    kMaxPrerollFrames    = 24000,
+    // The largest latency the app can report for the output device: two seconds.
+    kMaxOutputLatency    = 96000
 };
 
-// The slot map: a custom property of the Feed device (global scope, main element, no qualifier).
-// Its value is a CFData holding up to kMaxSlotMapEntries pairs of native-endian SInt32:
-// { process ID, slot }. Setting it replaces the whole map; an empty CFData clears it.
+// Custom properties.
+//
+// The slot map of the Feed (global scope, main element, no qualifier), set by the app. Its value
+// is a CFData holding up to kMaxSlotMapEntries pairs of native-endian SInt32: { process ID, slot }.
+// Setting it replaces the whole map; an empty CFData clears it.
+//
+// The app slots of the output device, read-only: a CFData of native-endian SInt32 triples
+// { process ID, slot, playing (0 or 1) }. A process keeps its slot after it stopped playing until
+// the slot is needed for another one. Changes are announced with PropertiesChanged.
+//
+// The latency of the output device, set by the app: a CFNumber, in frames, of what it adds on
+// the way to the real output. Reported as the device's latency, so that players keep picture and
+// sound together.
 enum {
-    kCrosspointDevicePropertySlotMap = 'cpsl'
+    kCrosspointDevicePropertySlotMap  = 'cpsl',
+    kCrosspointDevicePropertyAppSlots = 'cpam',
+    kCrosspointDevicePropertyLatency  = 'cplt'
 };
 
 #define kSampleRate          48000.0
@@ -62,10 +110,23 @@ enum {
 #define kPlugInBundleID      "app.crosspoint.driver"
 #define kMicDeviceName       "Crosspoint Mic"
 #define kFeedDeviceName      "Crosspoint Mic Feed"
+#define kOutputDeviceName    "Crosspoint"
+#define kReturnDeviceName    "Crosspoint Return"
 #define kMicDeviceUID        "CrosspointMic:0"
 #define kFeedDeviceUID       "CrosspointFeed:0"
+#define kOutputDeviceUID     "CrosspointOutput:0"
+#define kReturnDeviceUID     "CrosspointReturn:0"
 #define kMicModelUID         "CrosspointMic"
 #define kFeedModelUID        "CrosspointFeed"
+#define kOutputModelUID      "CrosspointOutput"
+#define kReturnModelUID      "CrosspointReturn"
+
+// The volume control: scalar 0...1, shown as decibels with an amplitude of scalar squared.
+#define kVolumeMinDecibels   (-96.0f)
+#define kVolumeMaxDecibels   0.0f
+
+// Below this a sample counts as silence when the Return catches up after a late start: -100 dB.
+#define kSilenceThreshold    1.0e-5f
 
 // Sample times beyond +-2^53 lose integer precision in a Float64; rejecting them also keeps all
 // SInt64 frame arithmetic below far away from overflow.
@@ -73,6 +134,7 @@ enum {
 
 _Static_assert(kRingFrames >= 48000, "the ring must hold at least one second");
 _Static_assert(kRingFrames % kZeroTimeStampPeriod == 0, "the ring must be a whole number of clock periods");
+_Static_assert(kMaxPrerollFrames < kRingFrames / 2, "the preroll must leave the ring room for the writer");
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_POINTER_LOCK_FREE == 2,
                "IO state must be lock-free");
 
@@ -85,61 +147,94 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 && ATOMI
 //==================================================================================================
 
 typedef enum {
-    kRoleMic  = 0,  // visible device with the input stream
-    kRoleFeed = 1   // hidden device with the output stream
+    kRoleMic    = 0,    // visible input device, reads the microphone loop
+    kRoleFeed   = 1,    // hidden output device, writes the microphone loop
+    kRoleOutput = 2,    // visible output device, writes the output loop
+    kRoleReturn = 3     // hidden input device, reads the output loop
 } DeviceRole;
+
+enum {
+    kRoleCount   = 4,
+    kDeviceCount = kRoleCount
+};
+
+typedef enum {
+    kLoopMic  = 0,      // Feed -> Mic
+    kLoopApps = 1       // Output -> Return
+} LoopID;
+
+enum { kLoopCount = 2 };
+
+typedef enum {
+    kControlVolume = 0,
+    kControlMute   = 1
+} ControlKind;
 
 typedef enum {
     kObjectKindPlugIn,
     kObjectKindDevice,
-    kObjectKindStream
+    kObjectKindStream,
+    kObjectKindControl
 } ObjectKind;
 
 typedef struct {
     ObjectKind  kind;
-    DeviceRole  role;   // valid for devices and streams
+    DeviceRole  role;       // valid for devices, streams and controls (whose device it is)
+    ControlKind control;    // valid for controls
 } ObjectRef;
 
 enum {
-    kRoleCount          = 2,
-    kDeviceCount        = kRoleCount,
-    kObjectIDMicDevice  = 2,
-    kObjectIDMicStream  = 3,
-    kObjectIDFeedDevice = 4,
-    kObjectIDFeedStream = 5
+    kObjectIDMicDevice     = 2,
+    kObjectIDMicStream     = 3,
+    kObjectIDFeedDevice    = 4,
+    kObjectIDFeedStream    = 5,
+    kObjectIDOutputDevice  = 6,
+    kObjectIDOutputStream  = 7,
+    kObjectIDReturnDevice  = 8,
+    kObjectIDReturnStream  = 9,
+    kObjectIDVolumeControl = 10,
+    kObjectIDMuteControl   = 11
 };
 
 static AudioObjectID DeviceObjectID(DeviceRole role)
 {
-    return (role == kRoleMic) ? kObjectIDMicDevice : kObjectIDFeedDevice;
+    return (AudioObjectID)kObjectIDMicDevice + 2 * (AudioObjectID)role;
 }
 
 static AudioObjectID StreamObjectID(DeviceRole role)
 {
-    return (role == kRoleMic) ? kObjectIDMicStream : kObjectIDFeedStream;
+    return DeviceObjectID(role) + 1;
+}
+
+static LoopID LoopOf(DeviceRole role)
+{
+    return (role == kRoleMic || role == kRoleFeed) ? kLoopMic : kLoopApps;
+}
+
+// The devices with an input stream; the others have an output stream.
+static Boolean IsInputDevice(DeviceRole role)
+{
+    return role == kRoleMic || role == kRoleReturn;
 }
 
 static Boolean ResolveObject(AudioObjectID objectID, ObjectRef* outObject)
 {
-    switch (objectID) {
-    case kAudioObjectPlugInObject:
-        *outObject = (ObjectRef){ kObjectKindPlugIn, kRoleMic };
+    if (objectID == kAudioObjectPlugInObject) {
+        *outObject = (ObjectRef){ kObjectKindPlugIn, kRoleMic, kControlVolume };
         return true;
-    case kObjectIDMicDevice:
-        *outObject = (ObjectRef){ kObjectKindDevice, kRoleMic };
-        return true;
-    case kObjectIDMicStream:
-        *outObject = (ObjectRef){ kObjectKindStream, kRoleMic };
-        return true;
-    case kObjectIDFeedDevice:
-        *outObject = (ObjectRef){ kObjectKindDevice, kRoleFeed };
-        return true;
-    case kObjectIDFeedStream:
-        *outObject = (ObjectRef){ kObjectKindStream, kRoleFeed };
-        return true;
-    default:
-        return false;
     }
+    if (objectID >= kObjectIDMicDevice && objectID <= kObjectIDReturnStream) {
+        const AudioObjectID index = objectID - kObjectIDMicDevice;
+        *outObject = (ObjectRef){ (index % 2 == 0) ? kObjectKindDevice : kObjectKindStream,
+                                  (DeviceRole)(index / 2), kControlVolume };
+        return true;
+    }
+    if (objectID == kObjectIDVolumeControl || objectID == kObjectIDMuteControl) {
+        *outObject = (ObjectRef){ kObjectKindControl, kRoleOutput,
+                                  (objectID == kObjectIDVolumeControl) ? kControlVolume : kControlMute };
+        return true;
+    }
+    return false;
 }
 
 static Boolean ResolveDevice(AudioObjectID objectID, ObjectRef* outDevice)
@@ -149,7 +244,13 @@ static Boolean ResolveDevice(AudioObjectID objectID, ObjectRef* outDevice)
 
 static UInt32 ChannelCount(DeviceRole role)
 {
-    return (role == kRoleMic) ? kMicChannelCount : kFeedChannelCount;
+    switch (role) {
+    case kRoleMic:    return kMicChannelCount;
+    case kRoleFeed:   return kFeedChannelCount;
+    case kRoleOutput: return kOutputChannelCount;
+    case kRoleReturn: return kReturnChannelCount;
+    }
+    return 0;
 }
 
 //==================================================================================================
@@ -157,7 +258,7 @@ static UInt32 ChannelCount(DeviceRole role)
 //==================================================================================================
 
 // Serializes everything that changes state from a non-realtime thread: StartIO/StopIO, the client
-// table and the slot map. Never taken on the IO thread.
+// tables, the slots, the slot map and the controls. Never taken on an IO thread.
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // The host, for change notifications. Set by Initialize.
@@ -167,11 +268,10 @@ static _Atomic(AudioServerPlugInHostRef) gHost = NULL;
 // start any IO; zero means "not initialized".
 static Float64 gHostTicksPerPeriod = 0.0;
 
-// The loopback that connects the Feed to the Mic.
+// A loop: what connects the two devices of a pair.
 typedef struct {
-    // Number of StartIO calls outstanding per device (indexed by DeviceRole) and in total.
-    // Written under gStateMutex, read lock-free by the property and IO paths.
-    _Atomic UInt32  deviceIOCount[kRoleCount];
+    // Number of StartIO calls outstanding on the two devices of the pair together. Written under
+    // gStateMutex, read lock-free by the property and IO paths.
     _Atomic UInt32  ioCount;
 
     // The shared clock. Sample time 0 is at anchorHostTime; the anchor is taken when the first of
@@ -181,24 +281,34 @@ typedef struct {
     _Atomic UInt64  clockSeed;
 
     // The ring holds valid audio for exactly the sample times in [writeStart, writeEnd): the part
-    // of the most recent gap-free run written by the Feed that has not been overwritten yet.
-    // Everything else reads as silence, which is what keeps a stopped or stalled Feed from looping
-    // stale audio into the Mic.
+    // of the most recent gap-free run written by the writing device that has not been overwritten
+    // yet. Everything else reads as silence, which is what keeps a stopped or stalled writer from
+    // looping stale audio into the reader.
     //
-    // Only the Feed's IO thread (and StartIO while nothing runs) writes these. Within a run both
-    // values only ever grow. runCounter is incremented when a new run begins, once before and
-    // once after the range is moved, so it is odd exactly while the range is in flux. LoopWrite
-    // and LoopRead explain how readers use this to never return anything but audio written for
-    // the requested sample time, or silence.
+    // Only the writing device's IO thread (and StartIO while nothing runs) writes these. Within a
+    // run both values only ever grow. runCounter is incremented when a new run begins, once before
+    // and once after the range is moved, so it is odd exactly while the range is in flux.
+    // LoopWrite and LoopRead explain how readers use this to never return anything but audio
+    // written for the requested sample time, or silence.
     _Atomic UInt64  runCounter;
     _Atomic SInt64  writeStart;
     _Atomic SInt64  writeEnd;
 
-    // Interleaved frames of kFeedChannelCount samples; frame T lives at index (T % kRingFrames).
-    Float32         ring[kRingFrames * kFeedChannelCount];
+    // Interleaved frames of 'channels' samples; frame T lives at index (T % kRingFrames).
+    UInt32          channels;
+    Float32*        ring;
 } Loopback;
 
-static Loopback gLoop;
+static Float32 gMicRing[kRingFrames * kFeedChannelCount];
+static Float32 gAppRing[kRingFrames * kReturnChannelCount];
+
+static Loopback gLoops[kLoopCount] = {
+    [kLoopMic]  = { .channels = kFeedChannelCount, .ring = gMicRing },
+    [kLoopApps] = { .channels = kReturnChannelCount, .ring = gAppRing }
+};
+
+// Number of StartIO calls outstanding per device. Written under gStateMutex.
+static _Atomic UInt32 gDeviceIOCount[kRoleCount];
 
 // The clients of the Mic device: which client ID belongs to which process. Each entry is one
 // atomic word, (client ID << 32) | process ID, or 0 if unused (stored process IDs are positive).
@@ -215,6 +325,62 @@ static _Atomic UInt64 gClients[kMaxClients];
 static _Atomic UInt64 gSlotTables[2][kMaxSlotMapEntries];
 static _Atomic UInt64 gSlotMapGeneration = 0;
 
+// The clients of the output device. Under gStateMutex.
+typedef struct {
+    UInt32  clientID;
+    pid_t   pid;
+    UInt32  slot;       // the slot it plays on while 'playing'
+    Boolean used;
+    Boolean playing;    // between StartIO and StopIO
+} OutputClient;
+
+static OutputClient gOutputClients[kMaxOutputClients];
+
+// The same clients as the IO path sees them: (client ID << 32) | (slot + 1) for every client that
+// is playing, at the same index as in gOutputClients, and 0 for all others.
+static _Atomic UInt64 gOutputClientSlots[kMaxOutputClients];
+
+// The slots of the Return. Under gStateMutex. Slot 0 is shared and never belongs to a process.
+typedef struct {
+    pid_t   pid;        // the process the slot belongs to; 0 while it never had one
+    UInt32  playing;    // clients of that process playing right now
+    UInt64  quietSince; // gSlotClock when the last of them stopped
+} AppSlot;
+
+static AppSlot gAppSlots[kAppSlotCount];
+static UInt64 gSlotClock = 0;
+
+// The clients of the Return. Under gStateMutex; the count is also read lock-free.
+typedef struct {
+    UInt32  clientID;
+    Boolean used;
+} ReturnClient;
+
+static ReturnClient gReturnClients[kMaxReturnClients];
+static _Atomic UInt32 gReturnClientCount = 0;
+
+// The writing side of the output loop, touched only by the output device's IO thread. A cycle is
+// opened by the first client that plays in it and published by WriteMix.
+typedef struct {
+    Boolean open;
+    SInt64  start;
+    SInt64  end;
+} WriteCycle;
+
+static WriteCycle gOutputCycle;
+
+// The reading side of the output loop. gReturnStarting is set when the Return starts IO and taken
+// by its first read, which then decides how far behind the Return reads (gReturnDelay, only
+// touched by the Return's IO thread).
+static _Atomic UInt32 gReturnStarting = 0;
+static SInt64 gReturnDelay = 0;
+
+// The controls of the output device and its latency. Under gStateMutex.
+static Float32 gVolume = 1.0f;
+static UInt32 gMuted = 0;
+static UInt32 gOutputLatency = 0;           // what the device reports
+static UInt32 gRequestedOutputLatency = 0;  // what the app asked for; applied by a configuration change
+
 // mach_absolute_time() is safe on a realtime thread (it does not block), but its declaration does
 // not carry the realtime attribute. This wrapper vouches for it, so that -Wfunction-effects can
 // verify everything else the IO entry points call.
@@ -227,7 +393,55 @@ static UInt64 HostTimeNow(void) CA_REALTIME_API
 #pragma clang diagnostic pop
 
 //==================================================================================================
-// Clients and slots
+// Notifications
+//
+// Changes that the host itself causes (a client starting IO, a client being added) are announced
+// from a thread of their own rather than from inside the host's call.
+//==================================================================================================
+
+typedef struct {
+    AudioObjectID               object;
+    UInt32                      count;
+    AudioObjectPropertyAddress  addresses[2];
+} Notification;
+
+static const Notification kAppSlotsChanged = {
+    kObjectIDOutputDevice, 1,
+    { { kCrosspointDevicePropertyAppSlots, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain } }
+};
+
+static const Notification kDeviceListChanged = {
+    kAudioObjectPlugInObject, 2,
+    { { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+      { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain } }
+};
+
+static void SendNotification(void* context)
+{
+    const Notification* const notification = context;
+    const AudioServerPlugInHostRef host = atomic_load(&gHost);
+    if (host != NULL) {
+        host->PropertiesChanged(host, notification->object, notification->count, notification->addresses);
+    }
+}
+
+static void Notify(const Notification* notification)
+{
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), (void*)(uintptr_t)notification,
+                     SendNotification);
+}
+
+static void SendLatencyChangeRequest(void* context)
+{
+    UNUSED(context);
+    const AudioServerPlugInHostRef host = atomic_load(&gHost);
+    if (host != NULL) {
+        host->RequestDeviceConfigurationChange(host, kObjectIDOutputDevice, 0, NULL);
+    }
+}
+
+//==================================================================================================
+// Clients and slots of the microphone
 //==================================================================================================
 
 // Records that `clientID` belongs to process `pid`, or forgets the client if `pid` is not a valid
@@ -359,6 +573,200 @@ static CFDataRef CopySlotMap(void)
 }
 
 //==================================================================================================
+// Clients and slots of the output device
+//==================================================================================================
+
+// Under gStateMutex. Index of the client in gOutputClients, or -1.
+static int FindOutputClient(UInt32 clientID)
+{
+    for (int i = 0; i < kMaxOutputClients; ++i) {
+        if (gOutputClients[i].used && gOutputClients[i].clientID == clientID) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void AddOutputClient(UInt32 clientID, pid_t pid)
+{
+    pthread_mutex_lock(&gStateMutex);
+    int index = FindOutputClient(clientID);
+    for (int i = 0; index < 0 && i < kMaxOutputClients; ++i) {
+        if (!gOutputClients[i].used) {
+            index = i;
+        }
+    }
+    // A full table leaves the client unrecorded: it plays on the shared slot.
+    if (index >= 0 && !gOutputClients[index].playing) {
+        gOutputClients[index] = (OutputClient){ .clientID = clientID, .pid = pid, .used = true };
+    }
+    pthread_mutex_unlock(&gStateMutex);
+}
+
+// Under gStateMutex. The slot for a process that starts playing: the one it has, else one that
+// never had a process, else the one that has been quiet the longest, else the shared slot 0.
+static UInt32 TakeAppSlot(pid_t pid)
+{
+    if (pid <= 0) {
+        return 0;
+    }
+    for (UInt32 slot = 1; slot < kAppSlotCount; ++slot) {
+        if (gAppSlots[slot].pid == pid) {
+            return slot;
+        }
+    }
+    UInt32 quietest = 0;
+    for (UInt32 slot = 1; slot < kAppSlotCount; ++slot) {
+        if (gAppSlots[slot].pid == 0) {
+            quietest = slot;
+            break;
+        }
+        if (gAppSlots[slot].playing == 0
+            && (quietest == 0 || gAppSlots[slot].quietSince < gAppSlots[quietest].quietSince)) {
+            quietest = slot;
+        }
+    }
+    if (quietest != 0) {
+        gAppSlots[quietest] = (AppSlot){ .pid = pid };
+    }
+    return quietest;
+}
+
+// Under gStateMutex. True if what the app slots property reports changed.
+static Boolean StartOutputClient(UInt32 clientID)
+{
+    const int index = FindOutputClient(clientID);
+    if (index < 0 || gOutputClients[index].playing) {
+        return false;
+    }
+    OutputClient* const client = &gOutputClients[index];
+    client->slot = TakeAppSlot(client->pid);
+    client->playing = true;
+    gAppSlots[client->slot].playing += 1;
+    atomic_store(&gOutputClientSlots[index], ((UInt64)clientID << 32) | (UInt64)(client->slot + 1));
+    return true;
+}
+
+// Under gStateMutex. True if what the app slots property reports changed.
+static Boolean StopOutputClient(UInt32 clientID)
+{
+    const int index = FindOutputClient(clientID);
+    if (index < 0 || !gOutputClients[index].playing) {
+        return false;
+    }
+    OutputClient* const client = &gOutputClients[index];
+    atomic_store(&gOutputClientSlots[index], 0);
+    client->playing = false;
+    AppSlot* const slot = &gAppSlots[client->slot];
+    if (slot->playing > 0 && --slot->playing == 0) {
+        slot->quietSince = ++gSlotClock;
+    }
+    return true;
+}
+
+// True if what the app slots property reports changed.
+static Boolean RemoveOutputClient(UInt32 clientID)
+{
+    pthread_mutex_lock(&gStateMutex);
+    const Boolean changed = StopOutputClient(clientID);
+    const int index = FindOutputClient(clientID);
+    if (index >= 0) {
+        gOutputClients[index] = (OutputClient){ .used = false };
+    }
+    pthread_mutex_unlock(&gStateMutex);
+    return changed;
+}
+
+// Realtime: the slot a client of the output device plays on. Unknown clients play on slot 0.
+static UInt32 SlotForOutputClient(UInt32 clientID)
+{
+    for (int i = 0; i < kMaxOutputClients; ++i) {
+        const UInt64 entry = atomic_load_explicit(&gOutputClientSlots[i], memory_order_relaxed);
+        if (entry != 0 && (UInt32)(entry >> 32) == clientID) {
+            const UInt32 slot = (UInt32)entry - 1;
+            return (slot < kAppSlotCount) ? slot : 0;
+        }
+    }
+    return 0;
+}
+
+// The app slots property (+1 reference): { pid, slot, playing } for every slot that belongs to a
+// process, then for every process that plays on the shared slot.
+static CFDataRef CopyAppSlots(void)
+{
+    SInt32 triples[kAppSlotCount + kMaxOutputClients][3];
+    CFIndex count = 0;
+
+    pthread_mutex_lock(&gStateMutex);
+    for (UInt32 slot = 1; slot < kAppSlotCount; ++slot) {
+        if (gAppSlots[slot].pid > 0) {
+            triples[count][0] = gAppSlots[slot].pid;
+            triples[count][1] = (SInt32)slot;
+            triples[count][2] = (gAppSlots[slot].playing > 0) ? 1 : 0;
+            ++count;
+        }
+    }
+    for (int i = 0; i < kMaxOutputClients; ++i) {
+        const OutputClient* const client = &gOutputClients[i];
+        if (!client->used || !client->playing || client->slot != 0 || client->pid <= 0) {
+            continue;
+        }
+        Boolean listed = false;
+        for (CFIndex j = 0; j < count && !listed; ++j) {
+            listed = triples[j][0] == client->pid && triples[j][1] == 0;
+        }
+        if (!listed) {
+            triples[count][0] = client->pid;
+            triples[count][1] = 0;
+            triples[count][2] = 1;
+            ++count;
+        }
+    }
+    pthread_mutex_unlock(&gStateMutex);
+    return CFDataCreate(NULL, (const UInt8*)triples, count * (CFIndex)sizeof(triples[0]));
+}
+
+// The output device is offered only while the Return has a client: the app that carries the
+// sound on. True if that changed.
+static Boolean SetReturnClient(UInt32 clientID, Boolean present)
+{
+    pthread_mutex_lock(&gStateMutex);
+    const UInt32 before = atomic_load(&gReturnClientCount);
+    int index = -1;
+    int freeIndex = -1;
+    for (int i = 0; i < kMaxReturnClients; ++i) {
+        if (gReturnClients[i].used && gReturnClients[i].clientID == clientID) {
+            index = i;
+        } else if (!gReturnClients[i].used && freeIndex < 0) {
+            freeIndex = i;
+        }
+    }
+    if (present && index < 0 && freeIndex >= 0) {
+        gReturnClients[freeIndex] = (ReturnClient){ .clientID = clientID, .used = true };
+        atomic_store(&gReturnClientCount, before + 1);
+    } else if (!present && index >= 0) {
+        gReturnClients[index] = (ReturnClient){ .used = false };
+        atomic_store(&gReturnClientCount, before - 1);
+    }
+    const Boolean changed = (before > 0) != (atomic_load(&gReturnClientCount) > 0);
+    pthread_mutex_unlock(&gStateMutex);
+    return changed;
+}
+
+// Every process that talks to the audio server becomes a client of every device, so only the app
+// itself counts on the Return: its bundle identifier says which one it is.
+static Boolean IsCrosspointApp(const AudioServerPlugInClientInfo* info)
+{
+    return info->mBundleID != NULL && CFGetTypeID(info->mBundleID) == CFStringGetTypeID()
+        && CFStringCompare(info->mBundleID, CFSTR("app.crosspoint.Crosspoint"), 0) == kCFCompareEqualTo;
+}
+
+static Boolean OutputIsPublished(void)
+{
+    return atomic_load(&gReturnClientCount) > 0;
+}
+
+//==================================================================================================
 // Ring buffer (real-time safe: no locks, no allocation, no system calls)
 //==================================================================================================
 
@@ -372,42 +780,107 @@ static Boolean FrameFromSampleTime(Float64 sampleTime, SInt64* outFrame)
     return true;
 }
 
-// Copies the Feed's frames [first, first + count) into the ring, splitting the copy where the ring
-// wraps. Requires 0 <= first and 0 <= count <= kRingFrames.
-static void CopyIntoRing(Float32* ring, SInt64 first, const Float32* source, SInt64 count)
+// Copies all channels of frames [first, first + count) into the ring, splitting the copy where the
+// ring wraps. Requires 0 <= first and 0 <= count <= kRingFrames.
+static void CopyIntoRing(Loopback* loop, SInt64 first, const Float32* source, SInt64 count)
 {
+    const size_t frameBytes = loop->channels * sizeof(Float32);
     const SInt64 offset = first % kRingFrames;
     const SInt64 head = (count < kRingFrames - offset) ? count : kRingFrames - offset;
-    memcpy(ring + offset * kFeedChannelCount, source, (size_t)head * kFeedBytesPerFrame);
-    memcpy(ring, source + head * kFeedChannelCount, (size_t)(count - head) * kFeedBytesPerFrame);
+    memcpy(loop->ring + offset * loop->channels, source, (size_t)head * frameBytes);
+    memcpy(loop->ring, source + head * loop->channels, (size_t)(count - head) * frameBytes);
 }
 
-// Copies the two channels of `slot` for frames [first, first + count) out of the ring. Requires
-// 0 <= first, 0 <= count <= kRingFrames and slot < kSlotCount.
-static void CopySlotFromRing(const Float32* ring, SInt64 first, UInt32 slot, Float32* destination, SInt64 count)
+// Silences all channels of frames [first, first + count). Same requirements.
+static void ZeroRing(Loopback* loop, SInt64 first, SInt64 count)
+{
+    const size_t frameBytes = loop->channels * sizeof(Float32);
+    const SInt64 offset = first % kRingFrames;
+    const SInt64 head = (count < kRingFrames - offset) ? count : kRingFrames - offset;
+    memset(loop->ring + offset * loop->channels, 0, (size_t)head * frameBytes);
+    memset(loop->ring, 0, (size_t)(count - head) * frameBytes);
+}
+
+// Adds a stereo buffer to the two channels of 'slot' for frames [first, first + count). Same
+// requirements, and slot < kAppSlotCount.
+static void AddToRing(Loopback* loop, SInt64 first, UInt32 slot, const Float32* source, SInt64 count)
 {
     SInt64 index = first % kRingFrames;
     for (SInt64 i = 0; i < count; ++i) {
-        const Float32* const frame = ring + index * kFeedChannelCount + slot * kMicChannelCount;
-        destination[i * kMicChannelCount] = frame[0];
-        destination[i * kMicChannelCount + 1] = frame[1];
+        Float32* const frame = loop->ring + index * loop->channels + slot * kOutputChannelCount;
+        frame[0] += source[i * kOutputChannelCount];
+        frame[1] += source[i * kOutputChannelCount + 1];
         if (++index == kRingFrames) {
             index = 0;
         }
     }
 }
 
-// Begins a new run of valid audio: empties the valid range and moves it to `frame`.
-static void LoopBeginRun(SInt64 frame)
+// Copies channels [channel, channel + channelCount) of frames [first, first + count) out of the
+// ring into an interleaved buffer of channelCount channels. Requires 0 <= first,
+// 0 <= count <= kRingFrames and channel + channelCount <= loop->channels.
+static void CopyFromRing(const Loopback* loop, SInt64 first, UInt32 channel, UInt32 channelCount,
+                         Float32* destination, SInt64 count)
 {
-    atomic_fetch_add(&gLoop.runCounter, 1);
-    atomic_store(&gLoop.writeStart, frame);
-    atomic_store(&gLoop.writeEnd, frame);
-    atomic_fetch_add(&gLoop.runCounter, 1);
+    SInt64 index = first % kRingFrames;
+    SInt64 done = 0;
+    while (done < count) {
+        const SInt64 run = (count - done < kRingFrames - index) ? count - done : kRingFrames - index;
+        if (channel == 0 && channelCount == loop->channels) {
+            memcpy(destination + done * channelCount, loop->ring + index * loop->channels,
+                   (size_t)run * channelCount * sizeof(Float32));
+        } else {
+            for (SInt64 i = 0; i < run; ++i) {
+                const Float32* const frame = loop->ring + (index + i) * loop->channels + channel;
+                Float32* const target = destination + (done + i) * channelCount;
+                for (UInt32 c = 0; c < channelCount; ++c) {
+                    target[c] = frame[c];
+                }
+            }
+        }
+        done += run;
+        index = 0;
+    }
 }
 
-// Feed side: stores `frameCount` frames (all slots) for sample times starting at `sampleTime`.
-static void LoopWrite(Float64 sampleTime, const Float32* source, UInt32 frameCount)
+// Begins a new run of valid audio: empties the valid range and moves it to 'frame'.
+static void LoopBeginRun(Loopback* loop, SInt64 frame)
+{
+    atomic_fetch_add(&loop->runCounter, 1);
+    atomic_store(&loop->writeStart, frame);
+    atomic_store(&loop->writeEnd, frame);
+    atomic_fetch_add(&loop->runCounter, 1);
+}
+
+// Writer side, before frames up to 'end' are written. Publication order: writeStart is raised
+// past the frames the write is about to overwrite before the first sample is touched, and
+// writeEnd is advanced only after the last sample is in place (by the caller). At every instant
+// the frames in [writeStart, writeEnd) are therefore intact in the ring, and a reader can tell
+// afterwards whether frames it copied were being overwritten: writeStart will have moved past
+// them.
+static void LoopReserve(Loopback* loop, SInt64 end)
+{
+    if (atomic_load(&loop->writeStart) < end - kRingFrames) {
+        atomic_store(&loop->writeStart, end - kRingFrames);
+    }
+    // The samples are plain memory, and on ARM plain stores are not ordered against the atomic
+    // stores before them. The barrier makes "announce, then overwrite" hold for other cores too.
+    // (The opposite end needs none: the atomic store of writeEnd is ordered after all earlier
+    // stores by itself.)
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
+// Writer side: a write that does not continue the previous one (the writer skipped a cycle or
+// restarted) invalidates everything written before and begins a new run at 'first'.
+static void LoopContinue(Loopback* loop, SInt64 first)
+{
+    if (first != atomic_load(&loop->writeEnd)) {
+        LoopBeginRun(loop, first);
+    }
+}
+
+// Feed side: stores 'frameCount' frames (all slots) for sample times starting at 'sampleTime'.
+static void LoopWrite(Loopback* loop, Float64 sampleTime, const Float32* source, UInt32 frameCount)
 {
     SInt64 start;
     if (!FrameFromSampleTime(sampleTime, &start)) {
@@ -424,51 +897,29 @@ static void LoopWrite(Float64 sampleTime, const Float32* source, UInt32 frameCou
     if (first >= end) {
         return;
     }
-
-    // A write that does not continue the previous one (the Feed skipped a cycle or restarted)
-    // invalidates everything written before and begins a new run.
-    if (first != atomic_load(&gLoop.writeEnd)) {
-        LoopBeginRun(first);
-    }
-
-    // Publication order: writeStart is raised past the frames this write is about to overwrite
-    // before the first sample is touched, and writeEnd is advanced only after the last sample is
-    // in place. At every instant the frames in [writeStart, writeEnd) are therefore intact in the
-    // ring, and a reader can tell afterwards whether frames it copied were being overwritten:
-    // writeStart will have moved past them.
-    if (atomic_load(&gLoop.writeStart) < end - kRingFrames) {
-        atomic_store(&gLoop.writeStart, end - kRingFrames);
-    }
-    // The samples are plain memory, and on ARM plain stores are not ordered against the atomic
-    // stores before them. The barrier makes "announce, then overwrite" hold for other cores too.
-    // (The opposite end needs none: the atomic store of writeEnd is ordered after all earlier
-    // stores by itself.)
-    atomic_thread_fence(memory_order_seq_cst);
-    CopyIntoRing(gLoop.ring, first, source + (first - start) * kFeedChannelCount, end - first);
-    atomic_store(&gLoop.writeEnd, end);
+    LoopContinue(loop, first);
+    LoopReserve(loop, end);
+    CopyIntoRing(loop, first, source + (first - start) * loop->channels, end - first);
+    atomic_store(&loop->writeEnd, end);
 }
 
-// Mic side: fills `destination` with the two channels of `slot` for the sample times starting at
-// `sampleTime`, using silence for every frame the Feed has not (or no longer) provided. Without a
-// slot the whole buffer is silence.
-static void LoopRead(Float64 sampleTime, Boolean hasSlot, UInt32 slot, Float32* destination, UInt32 frameCount)
+// Reader side: fills 'destination' with channels [channel, channel + channelCount) of the frames
+// starting at 'start', using silence for every frame the writer has not (or no longer) provided.
+static void LoopRead(const Loopback* loop, SInt64 start, UInt32 channel, UInt32 channelCount,
+                     Float32* destination, UInt32 frameCount)
 {
-    memset(destination, 0, (size_t)frameCount * kMicBytesPerFrame);
-
-    SInt64 start;
-    if (!hasSlot || slot >= kSlotCount || !FrameFromSampleTime(sampleTime, &start)) {
-        return;
-    }
+    const size_t frameBytes = channelCount * sizeof(Float32);
+    memset(destination, 0, (size_t)frameCount * frameBytes);
     const SInt64 end = start + (SInt64)frameCount;
 
-    const UInt64 run = atomic_load(&gLoop.runCounter);
+    const UInt64 run = atomic_load(&loop->runCounter);
     if ((run & 1) != 0) {
         return;     // a new run is just beginning; it has no audio yet
     }
     // writeEnd is loaded before writeStart. Within a run both only grow, so this pairing can only
     // shrink the range, never extend it over frames that were not written.
-    const SInt64 writeEnd = atomic_load(&gLoop.writeEnd);
-    const SInt64 writeStart = atomic_load(&gLoop.writeStart);
+    const SInt64 writeEnd = atomic_load(&loop->writeEnd);
+    const SInt64 writeStart = atomic_load(&loop->writeStart);
     SInt64 lo = (start > writeStart) ? start : writeStart;
     const SInt64 hi = (end < writeEnd) ? end : writeEnd;
     if (lo >= hi) {
@@ -480,25 +931,135 @@ static void LoopRead(Float64 sampleTime, Boolean hasSlot, UInt32 slot, Float32* 
     if (hi - lo > kRingFrames) {
         lo = hi - kRingFrames;
     }
-    Float32* const target = destination + (lo - start) * kMicChannelCount;
-    CopySlotFromRing(gLoop.ring, lo, slot, target, hi - lo);
+    Float32* const target = destination + (lo - start) * channelCount;
+    CopyFromRing(loop, lo, channel, channelCount, target, hi - lo);
 
-    // The counterpart of the barrier in LoopWrite: without it the CPU may perform the loads of
+    // The counterpart of the barrier in LoopReserve: without it the CPU may perform the loads of
     // the check below before it has finished the loads of the copy above, and the check would
     // vouch for samples that were read after it.
     atomic_thread_fence(memory_order_seq_cst);
 
     // Now check what happened in the meantime. Frames below the current writeStart have expired:
-    // the Feed was overwriting them during the copy, so they may be torn. And if a new run began
+    // the writer was overwriting them during the copy, so they may be torn. And if a new run began
     // at any point since runCounter was loaded, neither the range nor the copy can be trusted.
     // Either way the affected frames are no longer valid audio, and what is not valid is silence.
-    SInt64 expired = atomic_load(&gLoop.writeStart);
-    if (atomic_load(&gLoop.runCounter) != run || expired > hi) {
+    SInt64 expired = atomic_load(&loop->writeStart);
+    if (atomic_load(&loop->runCounter) != run || expired > hi) {
         expired = hi;
     }
     if (expired > lo) {
-        memset(target, 0, (size_t)(expired - lo) * kMicBytesPerFrame);
+        memset(target, 0, (size_t)(expired - lo) * frameBytes);
     }
+}
+
+// Mic side: the two channels of 'slot', or silence without a slot.
+static void MicRead(Float64 sampleTime, Boolean hasSlot, UInt32 slot, Float32* destination, UInt32 frameCount)
+{
+    SInt64 start;
+    if (!hasSlot || slot >= kSlotCount || !FrameFromSampleTime(sampleTime, &start)) {
+        memset(destination, 0, (size_t)frameCount * kMicBytesPerFrame);
+        return;
+    }
+    LoopRead(&gLoops[kLoopMic], start, slot * kMicChannelCount, kMicChannelCount, destination, frameCount);
+}
+
+// Output side, called by each client's ProcessOutput and by WriteMix: makes sure the frames of the
+// current cycle are claimed and silent before the first client adds to them. A new cycle (another
+// start time) opens a new range; a longer buffer than the cycle's extends it. False if the cycle
+// cannot be stored.
+static Boolean OutputCycleEnsure(Float64 sampleTime, UInt32 frameCount, SInt64* outStart)
+{
+    Loopback* const loop = &gLoops[kLoopApps];
+    WriteCycle* const cycle = &gOutputCycle;
+    SInt64 start;
+    if (!FrameFromSampleTime(sampleTime, &start) || start < 0 || frameCount > kRingFrames / 2) {
+        return false;
+    }
+    const SInt64 end = start + (SInt64)frameCount;
+    if (!cycle->open || cycle->start != start) {
+        LoopContinue(loop, start);
+        LoopReserve(loop, end);
+        ZeroRing(loop, start, end - start);
+        *cycle = (WriteCycle){ .open = true, .start = start, .end = end };
+    } else if (end > cycle->end) {
+        LoopReserve(loop, end);
+        ZeroRing(loop, cycle->end, end - cycle->end);
+        cycle->end = end;
+    }
+    *outStart = start;
+    return true;
+}
+
+// Output side: one client's sound, into its slot.
+static void OutputAdd(UInt32 clientID, Float64 sampleTime, const Float32* source, UInt32 frameCount)
+{
+    SInt64 start;
+    if (OutputCycleEnsure(sampleTime, frameCount, &start)) {
+        AddToRing(&gLoops[kLoopApps], start, SlotForOutputClient(clientID), source, frameCount);
+    }
+}
+
+// Output side, once per cycle after every client: makes the cycle visible to the Return.
+static void OutputPublish(Float64 sampleTime, UInt32 frameCount)
+{
+    SInt64 start;
+    if (OutputCycleEnsure(sampleTime, frameCount, &start)) {
+        atomic_store(&gLoops[kLoopApps].writeEnd, start + (SInt64)frameCount);
+        gOutputCycle.open = false;
+    }
+}
+
+// Return side: how many frames from 'first' on, at most 'limit', are silent on every channel.
+// Frames without valid audio are silent too.
+static SInt64 LeadingSilence(const Loopback* loop, SInt64 first, SInt64 limit)
+{
+    const SInt64 writeEnd = atomic_load(&loop->writeEnd);
+    const SInt64 writeStart = atomic_load(&loop->writeStart);
+    SInt64 frame = first;
+    for (; frame < first + limit; ++frame) {
+        if (frame < writeStart || frame >= writeEnd) {
+            continue;
+        }
+        const Float32* const samples = loop->ring + (frame % kRingFrames) * loop->channels;
+        Boolean silent = true;
+        for (UInt32 c = 0; c < loop->channels && silent; ++c) {
+            silent = samples[c] < kSilenceThreshold && samples[c] > -kSilenceThreshold;
+        }
+        if (!silent) {
+            break;
+        }
+    }
+    return frame - first;
+}
+
+// Return side: all slots for the sample times starting at 'sampleTime'.
+//
+// The app starts the Return when it learns that something plays, a moment after the sound began.
+// So the first read after a start looks back to where the run of sound began, if that is less
+// than kMaxPrerollFrames ago, and from then on reads that far behind: nothing is lost. The delay
+// is given back wherever every slot is silent, which drops only silence.
+static void ReturnRead(Float64 sampleTime, Float32* destination, UInt32 frameCount)
+{
+    const Loopback* const loop = &gLoops[kLoopApps];
+    SInt64 start;
+    if (!FrameFromSampleTime(sampleTime, &start)) {
+        memset(destination, 0, (size_t)frameCount * kReturnChannelCount * sizeof(Float32));
+        return;
+    }
+    if (atomic_exchange(&gReturnStarting, 0) != 0) {
+        gReturnDelay = 0;
+        const UInt64 run = atomic_load(&loop->runCounter);
+        const SInt64 writeEnd = atomic_load(&loop->writeEnd);
+        const SInt64 writeStart = atomic_load(&loop->writeStart);
+        if ((run & 1) == 0 && writeEnd > writeStart && start > writeStart
+            && start - writeStart <= kMaxPrerollFrames) {
+            gReturnDelay = start - writeStart;
+        }
+    }
+    if (gReturnDelay > 0) {
+        gReturnDelay -= LeadingSilence(loop, start - gReturnDelay, gReturnDelay);
+    }
+    LoopRead(loop, start - gReturnDelay, 0, kReturnChannelCount, destination, frameCount);
 }
 
 //==================================================================================================
@@ -512,17 +1073,48 @@ static CFStringRef CopyConstantString(CFStringRef string)
 
 static CFStringRef CopyDeviceName(DeviceRole role)
 {
-    return CopyConstantString((role == kRoleFeed) ? CFSTR(kFeedDeviceName) : CFSTR(kMicDeviceName));
+    switch (role) {
+    case kRoleMic:    return CopyConstantString(CFSTR(kMicDeviceName));
+    case kRoleFeed:   return CopyConstantString(CFSTR(kFeedDeviceName));
+    case kRoleOutput: return CopyConstantString(CFSTR(kOutputDeviceName));
+    case kRoleReturn: return CopyConstantString(CFSTR(kReturnDeviceName));
+    }
+    return NULL;
 }
 
 static CFStringRef CopyDeviceUID(DeviceRole role)
 {
-    return CopyConstantString((role == kRoleFeed) ? CFSTR(kFeedDeviceUID) : CFSTR(kMicDeviceUID));
+    switch (role) {
+    case kRoleMic:    return CopyConstantString(CFSTR(kMicDeviceUID));
+    case kRoleFeed:   return CopyConstantString(CFSTR(kFeedDeviceUID));
+    case kRoleOutput: return CopyConstantString(CFSTR(kOutputDeviceUID));
+    case kRoleReturn: return CopyConstantString(CFSTR(kReturnDeviceUID));
+    }
+    return NULL;
 }
 
 static CFStringRef CopyModelUID(DeviceRole role)
 {
-    return CopyConstantString((role == kRoleFeed) ? CFSTR(kFeedModelUID) : CFSTR(kMicModelUID));
+    switch (role) {
+    case kRoleMic:    return CopyConstantString(CFSTR(kMicModelUID));
+    case kRoleFeed:   return CopyConstantString(CFSTR(kFeedModelUID));
+    case kRoleOutput: return CopyConstantString(CFSTR(kOutputModelUID));
+    case kRoleReturn: return CopyConstantString(CFSTR(kReturnModelUID));
+    }
+    return NULL;
+}
+
+// The devices the plug-in offers right now, in order.
+static UInt32 PublishedDevices(AudioObjectID devices[kDeviceCount])
+{
+    UInt32 count = 0;
+    devices[count++] = kObjectIDMicDevice;
+    devices[count++] = kObjectIDFeedDevice;
+    if (OutputIsPublished()) {
+        devices[count++] = kObjectIDOutputDevice;
+    }
+    devices[count++] = kObjectIDReturnDevice;
+    return count;
 }
 
 static AudioObjectID FindDeviceWithUID(CFStringRef uid)
@@ -532,6 +1124,12 @@ static AudioObjectID FindDeviceWithUID(CFStringRef uid)
     }
     if (CFEqual(uid, CFSTR(kFeedDeviceUID))) {
         return kObjectIDFeedDevice;
+    }
+    if (CFEqual(uid, CFSTR(kOutputDeviceUID))) {
+        return OutputIsPublished() ? kObjectIDOutputDevice : kAudioObjectUnknown;
+    }
+    if (CFEqual(uid, CFSTR(kReturnDeviceUID))) {
+        return kObjectIDReturnDevice;
     }
     return kAudioObjectUnknown;
 }
@@ -564,10 +1162,20 @@ static Boolean IsStreamFormat(DeviceRole role, const AudioStreamBasicDescription
         && candidate->mBitsPerChannel == format.mBitsPerChannel;
 }
 
-// True if an owned object of class `classID` (a direct subclass of AudioObject) passes the class
-// filter that kAudioObjectPropertyOwnedObjects takes as its qualifier. An empty filter passes
-// everything.
-static Boolean PassesClassFilter(AudioClassID classID, UInt32 qualifierSize, const void* qualifier)
+// The classes of an owned object, most specific first.
+typedef struct {
+    UInt32      count;
+    AudioClassID classes[3];
+} ClassChain;
+
+static const ClassChain kDeviceClasses = { 1, { kAudioDeviceClassID } };
+static const ClassChain kStreamClasses = { 1, { kAudioStreamClassID } };
+static const ClassChain kVolumeClasses = { 3, { kAudioVolumeControlClassID, kAudioLevelControlClassID, kAudioControlClassID } };
+static const ClassChain kMuteClasses = { 3, { kAudioMuteControlClassID, kAudioBooleanControlClassID, kAudioControlClassID } };
+
+// True if an owned object of the given classes passes the class filter that
+// kAudioObjectPropertyOwnedObjects takes as its qualifier. An empty filter passes everything.
+static Boolean PassesClassFilter(const ClassChain* chain, UInt32 qualifierSize, const void* qualifier)
 {
     const UInt32 count = (qualifier != NULL) ? qualifierSize / (UInt32)sizeof(AudioClassID) : 0;
     if (count == 0) {
@@ -576,11 +1184,46 @@ static Boolean PassesClassFilter(AudioClassID classID, UInt32 qualifierSize, con
     for (UInt32 i = 0; i < count; ++i) {
         AudioClassID wanted;
         memcpy(&wanted, (const UInt8*)qualifier + i * sizeof(AudioClassID), sizeof(wanted));
-        if (wanted == classID || wanted == kAudioObjectClassID) {
+        if (wanted == kAudioObjectClassID) {
             return true;
+        }
+        for (UInt32 c = 0; c < chain->count; ++c) {
+            if (wanted == chain->classes[c]) {
+                return true;
+            }
         }
     }
     return false;
+}
+
+// Volume: the scalar is what the volume keys and sliders move; its square is the amplitude.
+static Float32 ClampScalar(Float32 scalar)
+{
+    if (!(scalar > 0.0f)) {     // also catches NaN
+        return 0.0f;
+    }
+    return (scalar > 1.0f) ? 1.0f : scalar;
+}
+
+static Float32 ScalarToDecibels(Float32 scalar)
+{
+    scalar = ClampScalar(scalar);
+    if (scalar <= 0.0f) {
+        return kVolumeMinDecibels;
+    }
+    const Float32 decibels = 40.0f * log10f(scalar);
+    return (decibels < kVolumeMinDecibels) ? kVolumeMinDecibels : decibels;
+}
+
+static Float32 DecibelsToScalar(Float32 decibels)
+{
+    if (!(decibels > kVolumeMinDecibels)) {   // also catches NaN
+        return 0.0f;
+    }
+    if (decibels > kVolumeMaxDecibels) {
+        decibels = kVolumeMaxDecibels;
+    }
+    return ClampScalar(powf(10.0f, decibels / 40.0f));
 }
 
 //==================================================================================================
@@ -666,24 +1309,25 @@ static OSStatus PutFormatList(PropertyOut* out, DeviceRole role)
     return PutList(out, &description, sizeof(description), 1);
 }
 
-// The Mic is plain stereo. The Feed's channels are carriers for kSlotCount independent stereo
-// mixes, so they are labelled as discrete channels rather than as a surround layout.
+// The Mic and the output device are plain stereo. The channels of the Feed and the Return are
+// carriers for independent stereo mixes, so they are labelled as discrete channels rather than as a
+// surround layout.
 static OSStatus PutChannelLayout(PropertyOut* out, DeviceRole role)
 {
     enum {
         kDescriptionsOffset = offsetof(AudioChannelLayout, mChannelDescriptions),
-        kMaxLayoutSize = kDescriptionsOffset + kFeedChannelCount * sizeof(AudioChannelDescription)
+        kMaxLayoutSize = kDescriptionsOffset + kMaxChannelCount * sizeof(AudioChannelDescription)
     };
     const UInt32 channelCount = ChannelCount(role);
     AudioChannelLayout header;
-    AudioChannelDescription descriptions[kFeedChannelCount];
+    AudioChannelDescription descriptions[kMaxChannelCount];
     UInt8 layout[kMaxLayoutSize];
 
     memset(&header, 0, sizeof(header));
     header.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
     header.mNumberChannelDescriptions = channelCount;
     memset(descriptions, 0, sizeof(descriptions));
-    if (role == kRoleMic) {
+    if (role == kRoleMic || role == kRoleOutput) {
         descriptions[0].mChannelLabel = kAudioChannelLabel_Left;
         descriptions[1].mChannelLabel = kAudioChannelLabel_Right;
     } else {
@@ -696,6 +1340,33 @@ static OSStatus PutChannelLayout(PropertyOut* out, DeviceRole role)
     memcpy(layout, &header, kDescriptionsOffset);
     memcpy(layout + kDescriptionsOffset, descriptions, channelCount * sizeof(AudioChannelDescription));
     return PutBytes(out, layout, kDescriptionsOffset + channelCount * (UInt32)sizeof(AudioChannelDescription));
+}
+
+// A Float32 that the caller passes in the output buffer, for the conversion properties.
+static OSStatus TakeInputFloat(const PropertyOut* out, Float32* outValue)
+{
+    *outValue = 0.0f;
+    if (out->sizeOnly) {
+        return kAudioHardwareNoError;
+    }
+    if (out->capacity < sizeof(Float32)) {
+        return kAudioHardwareBadPropertySizeError;
+    }
+    memcpy(outValue, out->data, sizeof(Float32));
+    return kAudioHardwareNoError;
+}
+
+static OSStatus PutFloat32(PropertyOut* out, Float32 value)
+{
+    return PutBytes(out, &value, sizeof(value));
+}
+
+static CFNumberRef CopyLatencyValue(void)
+{
+    pthread_mutex_lock(&gStateMutex);
+    const SInt32 latency = (SInt32)gRequestedOutputLatency;
+    pthread_mutex_unlock(&gStateMutex);
+    return CFNumberCreate(NULL, kCFNumberSInt32Type, &latency);
 }
 
 //==================================================================================================
@@ -727,11 +1398,12 @@ static OSStatus QueryPlugInProperty(const AudioObjectPropertyAddress* address, U
 
     case kAudioObjectPropertyOwnedObjects:
     case kAudioPlugInPropertyDeviceList: {
-        // The hidden Feed device is listed too; the HAL hides it based on IsHidden.
-        const AudioObjectID devices[kDeviceCount] = { kObjectIDMicDevice, kObjectIDFeedDevice };
+        // The hidden devices are listed too; the HAL hides them based on IsHidden.
+        AudioObjectID devices[kDeviceCount];
+        const UInt32 count = PublishedDevices(devices);
         const Boolean listed = address->mSelector == kAudioPlugInPropertyDeviceList
-                            || PassesClassFilter(kAudioDeviceClassID, qualifierSize, qualifier);
-        return PutList(out, devices, sizeof(AudioObjectID), listed ? kDeviceCount : 0);
+                            || PassesClassFilter(&kDeviceClasses, qualifierSize, qualifier);
+        return PutList(out, devices, sizeof(AudioObjectID), listed ? count : 0);
     }
 
     case kAudioPlugInPropertyTranslateUIDToDevice: {
@@ -769,7 +1441,7 @@ static OSStatus QueryDeviceProperty(const ObjectRef* device, const AudioObjectPr
     const DeviceRole role = device->role;
     const AudioObjectPropertyScope scope = address->mScope;
     const AudioObjectPropertyScope streamScope =
-        (role == kRoleMic) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
+        IsInputDevice(role) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput;
 
     if (address->mElement != kAudioObjectPropertyElementMain) {
         return kAudioHardwareUnknownPropertyError;
@@ -780,6 +1452,8 @@ static OSStatus QueryDeviceProperty(const ObjectRef* device, const AudioObjectPr
     }
     // Whether the queried scope includes the side of the device that has the stream.
     const Boolean coversStream = (scope == kAudioObjectPropertyScopeGlobal || scope == streamScope);
+    // Only the output device has controls, on its output side.
+    const Boolean hasControls = role == kRoleOutput && coversStream;
 
     switch (address->mSelector) {
     case kAudioObjectPropertyBaseClass:
@@ -799,16 +1473,28 @@ static OSStatus QueryDeviceProperty(const ObjectRef* device, const AudioObjectPr
     case kAudioDevicePropertyTransportType:
         return PutUInt32(out, kAudioDeviceTransportTypeVirtual);
 
-    case kAudioObjectPropertyOwnedObjects:
+    case kAudioObjectPropertyOwnedObjects: {
+        AudioObjectID owned[3];
+        UInt32 count = 0;
+        if (coversStream && PassesClassFilter(&kStreamClasses, qualifierSize, qualifier)) {
+            owned[count++] = StreamObjectID(role);
+        }
+        if (hasControls && PassesClassFilter(&kVolumeClasses, qualifierSize, qualifier)) {
+            owned[count++] = kObjectIDVolumeControl;
+        }
+        if (hasControls && PassesClassFilter(&kMuteClasses, qualifierSize, qualifier)) {
+            owned[count++] = kObjectIDMuteControl;
+        }
+        return PutList(out, owned, sizeof(AudioObjectID), count);
+    }
     case kAudioDevicePropertyStreams: {
         const AudioObjectID stream = StreamObjectID(role);
-        const Boolean listed = coversStream
-            && (address->mSelector == kAudioDevicePropertyStreams
-                || PassesClassFilter(kAudioStreamClassID, qualifierSize, qualifier));
-        return PutList(out, &stream, sizeof(stream), listed ? 1 : 0);
+        return PutList(out, &stream, sizeof(stream), coversStream ? 1 : 0);
     }
-    case kAudioObjectPropertyControlList:
-        return PutList(out, NULL, sizeof(AudioObjectID), 0);
+    case kAudioObjectPropertyControlList: {
+        const AudioObjectID controls[2] = { kObjectIDVolumeControl, kObjectIDMuteControl };
+        return PutList(out, controls, sizeof(AudioObjectID), hasControls ? 2 : 0);
+    }
     case kAudioDevicePropertyRelatedDevices: {
         // Each device stands alone here; the pairing with its sibling is private to the driver.
         const AudioObjectID self = DeviceObjectID(role);
@@ -823,18 +1509,27 @@ static OSStatus QueryDeviceProperty(const ObjectRef* device, const AudioObjectPr
     case kAudioDevicePropertyClockIsStable:
         return PutUInt32(out, 1);
     case kAudioDevicePropertyDeviceIsAlive:
-        return PutUInt32(out, 1);
+        return PutUInt32(out, (role != kRoleOutput || OutputIsPublished()) ? 1 : 0);
     case kAudioDevicePropertyDeviceIsRunning:
-        return PutUInt32(out, atomic_load(&gLoop.deviceIOCount[role]) > 0 ? 1 : 0);
+        return PutUInt32(out, atomic_load(&gDeviceIOCount[role]) > 0 ? 1 : 0);
     case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-        // Only the Mic, and only as an input.
-        return PutUInt32(out, (role == kRoleMic && coversStream) ? 1 : 0);
+        // The Mic as an input, the output device as an output.
+        return PutUInt32(out, ((role == kRoleMic || role == kRoleOutput) && coversStream) ? 1 : 0);
     case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-        return PutUInt32(out, 0);
+        // Alert sounds can play through the output device too.
+        return PutUInt32(out, (role == kRoleOutput && coversStream) ? 1 : 0);
     case kAudioDevicePropertyIsHidden:
-        return PutUInt32(out, (role == kRoleFeed) ? 1 : 0);
+        return PutUInt32(out, (role == kRoleFeed || role == kRoleReturn) ? 1 : 0);
 
-    case kAudioDevicePropertyLatency:
+    case kAudioDevicePropertyLatency: {
+        UInt32 latency = 0;
+        if (role == kRoleOutput && coversStream) {
+            pthread_mutex_lock(&gStateMutex);
+            latency = gOutputLatency;
+            pthread_mutex_unlock(&gStateMutex);
+        }
+        return PutUInt32(out, latency);
+    }
     case kAudioDevicePropertySafetyOffset:
         return PutUInt32(out, 0);
     case kAudioDevicePropertyZeroTimeStampPeriod:
@@ -862,23 +1557,48 @@ static OSStatus QueryDeviceProperty(const ObjectRef* device, const AudioObjectPr
         }
         return PutChannelLayout(out, role);
 
-    // The slot map and its announcement to the host exist only on the Feed, in the global scope.
+    // The custom properties and their announcement to the host: the slot map on the Feed, the app
+    // slots and the latency on the output device, all in the global scope.
     case kAudioObjectPropertyCustomPropertyInfoList: {
-        const AudioServerPlugInCustomPropertyInfo info = {
+        const AudioServerPlugInCustomPropertyInfo slotMap = {
             .mSelector = kCrosspointDevicePropertySlotMap,
             .mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
             .mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone
         };
-        if (role != kRoleFeed || scope != kAudioObjectPropertyScopeGlobal) {
+        const AudioServerPlugInCustomPropertyInfo output[2] = {
+            { .mSelector = kCrosspointDevicePropertyAppSlots,
+              .mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+              .mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone },
+            { .mSelector = kCrosspointDevicePropertyLatency,
+              .mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+              .mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone }
+        };
+        if (scope != kAudioObjectPropertyScopeGlobal) {
             return kAudioHardwareUnknownPropertyError;
         }
-        return PutList(out, &info, sizeof(info), 1);
+        if (role == kRoleFeed) {
+            return PutList(out, &slotMap, sizeof(slotMap), 1);
+        }
+        if (role == kRoleOutput) {
+            return PutList(out, output, sizeof(output[0]), 2);
+        }
+        return kAudioHardwareUnknownPropertyError;
     }
     case kCrosspointDevicePropertySlotMap:
         if (role != kRoleFeed || scope != kAudioObjectPropertyScopeGlobal) {
             return kAudioHardwareUnknownPropertyError;
         }
         return PutObject(out, WantsObject(out) ? CopySlotMap() : NULL);
+    case kCrosspointDevicePropertyAppSlots:
+        if (role != kRoleOutput || scope != kAudioObjectPropertyScopeGlobal) {
+            return kAudioHardwareUnknownPropertyError;
+        }
+        return PutObject(out, WantsObject(out) ? CopyAppSlots() : NULL);
+    case kCrosspointDevicePropertyLatency:
+        if (role != kRoleOutput || scope != kAudioObjectPropertyScopeGlobal) {
+            return kAudioHardwareUnknownPropertyError;
+        }
+        return PutObject(out, WantsObject(out) ? CopyLatencyValue() : NULL);
 
     default:
         return kAudioHardwareUnknownPropertyError;
@@ -905,7 +1625,7 @@ static OSStatus QueryStreamProperty(const ObjectRef* stream, const AudioObjectPr
     case kAudioStreamPropertyIsActive:
         return PutUInt32(out, 1);
     case kAudioStreamPropertyDirection:
-        return PutUInt32(out, (stream->role == kRoleMic) ? 1 : 0);
+        return PutUInt32(out, IsInputDevice(stream->role) ? 1 : 0);
     case kAudioStreamPropertyTerminalType:
         return PutUInt32(out, (stream->role == kRoleMic) ? kAudioStreamTerminalTypeMicrophone
                                                          : kAudioStreamTerminalTypeLine);
@@ -928,6 +1648,69 @@ static OSStatus QueryStreamProperty(const ObjectRef* stream, const AudioObjectPr
     }
 }
 
+static OSStatus QueryControlProperty(const ObjectRef* control, const AudioObjectPropertyAddress* address,
+                                     PropertyOut* out)
+{
+    const Boolean isVolume = control->control == kControlVolume;
+    if (address->mScope != kAudioObjectPropertyScopeGlobal || address->mElement != kAudioObjectPropertyElementMain) {
+        return kAudioHardwareUnknownPropertyError;
+    }
+
+    switch (address->mSelector) {
+    case kAudioObjectPropertyBaseClass:
+        return PutUInt32(out, isVolume ? kAudioLevelControlClassID : kAudioBooleanControlClassID);
+    case kAudioObjectPropertyClass:
+        return PutUInt32(out, isVolume ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
+    case kAudioObjectPropertyOwner:
+        return PutUInt32(out, kObjectIDOutputDevice);
+    case kAudioObjectPropertyOwnedObjects:
+        return PutList(out, NULL, sizeof(AudioObjectID), 0);
+    case kAudioControlPropertyScope:
+        return PutUInt32(out, kAudioObjectPropertyScopeOutput);
+    case kAudioControlPropertyElement:
+        return PutUInt32(out, kAudioObjectPropertyElementMain);
+    default:
+        break;
+    }
+
+    if (!isVolume) {
+        if (address->mSelector != kAudioBooleanControlPropertyValue) {
+            return kAudioHardwareUnknownPropertyError;
+        }
+        pthread_mutex_lock(&gStateMutex);
+        const UInt32 muted = gMuted;
+        pthread_mutex_unlock(&gStateMutex);
+        return PutUInt32(out, muted);
+    }
+
+    switch (address->mSelector) {
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+        pthread_mutex_lock(&gStateMutex);
+        const Float32 scalar = gVolume;
+        pthread_mutex_unlock(&gStateMutex);
+        return PutFloat32(out, (address->mSelector == kAudioLevelControlPropertyScalarValue)
+                                   ? scalar : ScalarToDecibels(scalar));
+    }
+    case kAudioLevelControlPropertyDecibelRange: {
+        const AudioValueRange range = { kVolumeMinDecibels, kVolumeMaxDecibels };
+        return PutBytes(out, &range, sizeof(range));
+    }
+    case kAudioLevelControlPropertyConvertScalarToDecibels:
+    case kAudioLevelControlPropertyConvertDecibelsToScalar: {
+        Float32 value;
+        const OSStatus status = TakeInputFloat(out, &value);
+        if (status != kAudioHardwareNoError) {
+            return status;
+        }
+        return PutFloat32(out, (address->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels)
+                                   ? ScalarToDecibels(value) : DecibelsToScalar(value));
+    }
+    default:
+        return kAudioHardwareUnknownPropertyError;
+    }
+}
+
 static OSStatus QueryProperty(const ObjectRef* object, const AudioObjectPropertyAddress* address,
                               UInt32 qualifierSize, const void* qualifier, PropertyOut* out)
 {
@@ -938,25 +1721,31 @@ static OSStatus QueryProperty(const ObjectRef* object, const AudioObjectProperty
         return QueryDeviceProperty(object, address, qualifierSize, qualifier, out);
     case kObjectKindStream:
         return QueryStreamProperty(object, address, out);
+    case kObjectKindControl:
+        return QueryControlProperty(object, address, out);
     }
     return kAudioHardwareBadObjectError;
 }
 
-// Only asked about properties that QueryProperty has confirmed to exist on `object`.
+// Only asked about properties that QueryProperty has confirmed to exist on 'object'.
 //
 // The sample rate and the stream formats are settable so that clients which insist on "setting"
 // the format they want succeed as long as they ask for the one format there is. Nothing ever
-// changes, so no configuration change is requested from the host. The slot map is the one
-// property that really changes.
+// changes, so no configuration change is requested from the host. The slot map, the latency and
+// the controls really change.
 static Boolean IsSettableProperty(const ObjectRef* object, AudioObjectPropertySelector selector)
 {
     switch (object->kind) {
     case kObjectKindPlugIn:
         return false;
     case kObjectKindDevice:
-        return selector == kAudioDevicePropertyNominalSampleRate || selector == kCrosspointDevicePropertySlotMap;
+        return selector == kAudioDevicePropertyNominalSampleRate || selector == kCrosspointDevicePropertySlotMap
+            || selector == kCrosspointDevicePropertyLatency;
     case kObjectKindStream:
         return selector == kAudioStreamPropertyVirtualFormat || selector == kAudioStreamPropertyPhysicalFormat;
+    case kObjectKindControl:
+        return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue
+            || selector == kAudioBooleanControlPropertyValue;
     }
     return false;
 }
@@ -1068,8 +1857,9 @@ static OSStatus ValidateDevice(AudioServerPlugInDriverRef inDriver, AudioObjectI
     return kAudioHardwareNoError;
 }
 
-// Only the Mic's clients are tracked: their process decides which slot they hear. Whoever plays
-// into the Feed needs no identity.
+// The Mic's clients: their process decides which slot they hear. The output device's clients: their
+// process decides which slot they play on. The Return's clients: while the app is one of them, the
+// output device is offered. Whoever plays into the Feed needs no identity.
 static OSStatus Crosspoint_AddDeviceClient(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
                                            const AudioServerPlugInClientInfo* inClientInfo)
 {
@@ -1081,8 +1871,20 @@ static OSStatus Crosspoint_AddDeviceClient(AudioServerPlugInDriverRef inDriver, 
     if (inClientInfo == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    if (device.role == kRoleMic) {
+    switch (device.role) {
+    case kRoleMic:
         SetClientProcess(inClientInfo->mClientID, inClientInfo->mProcessID);
+        break;
+    case kRoleOutput:
+        AddOutputClient(inClientInfo->mClientID, inClientInfo->mProcessID);
+        break;
+    case kRoleReturn:
+        if (IsCrosspointApp(inClientInfo) && SetReturnClient(inClientInfo->mClientID, true)) {
+            Notify(&kDeviceListChanged);
+        }
+        break;
+    case kRoleFeed:
+        break;
     }
     return kAudioHardwareNoError;
 }
@@ -1098,14 +1900,27 @@ static OSStatus Crosspoint_RemoveDeviceClient(AudioServerPlugInDriverRef inDrive
     if (inClientInfo == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    if (device.role == kRoleMic) {
+    switch (device.role) {
+    case kRoleMic:
         SetClientProcess(inClientInfo->mClientID, 0);
+        break;
+    case kRoleOutput:
+        if (RemoveOutputClient(inClientInfo->mClientID)) {
+            Notify(&kAppSlotsChanged);
+        }
+        break;
+    case kRoleReturn:
+        if (SetReturnClient(inClientInfo->mClientID, false)) {
+            Notify(&kDeviceListChanged);
+        }
+        break;
+    case kRoleFeed:
+        break;
     }
     return kAudioHardwareNoError;
 }
 
-// The devices have a fixed configuration and never request a change, so there is nothing to
-// perform or abort.
+// The only configuration change there is: the output device takes on the latency the app asked for.
 static OSStatus Crosspoint_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver,
                                                             AudioObjectID inDeviceObjectID,
                                                             UInt64 inChangeAction, void* inChangeInfo)
@@ -1113,7 +1928,13 @@ static OSStatus Crosspoint_PerformDeviceConfigurationChange(AudioServerPlugInDri
     ObjectRef device;
     UNUSED(inChangeAction);
     UNUSED(inChangeInfo);
-    return ValidateDevice(inDriver, inDeviceObjectID, &device);
+    const OSStatus status = ValidateDevice(inDriver, inDeviceObjectID, &device);
+    if (status == kAudioHardwareNoError && device.role == kRoleOutput) {
+        pthread_mutex_lock(&gStateMutex);
+        gOutputLatency = gRequestedOutputLatency;
+        pthread_mutex_unlock(&gStateMutex);
+    }
+    return status;
 }
 
 static OSStatus Crosspoint_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver,
@@ -1203,20 +2024,33 @@ static OSStatus Crosspoint_GetPropertyData(AudioServerPlugInDriverRef inDriver, 
     return status;
 }
 
+// Reads the CF object reference that a custom property is set with.
+static OSStatus TakeObjectValue(UInt32 dataSize, const void* data, CFTypeID type, CFTypeRef* outValue)
+{
+    CFTypeRef value = NULL;
+    *outValue = NULL;
+    if (dataSize != sizeof(value)) {
+        return kAudioHardwareBadPropertySizeError;
+    }
+    memcpy(&value, data, sizeof(value));
+    if (value == NULL || CFGetTypeID(value) != type) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    *outValue = value;
+    return kAudioHardwareNoError;
+}
+
 // Sets the slot map from the property value, a reference to a CFData, and tells the host if the
 // map changed.
 static OSStatus SetSlotMapProperty(const AudioObjectPropertyAddress* address, UInt32 dataSize, const void* data)
 {
     CFTypeRef value = NULL;
     Boolean changed = false;
-    if (dataSize != sizeof(value)) {
-        return kAudioHardwareBadPropertySizeError;
+    OSStatus status = TakeObjectValue(dataSize, data, CFDataGetTypeID(), &value);
+    if (status != kAudioHardwareNoError) {
+        return status;
     }
-    memcpy(&value, data, sizeof(value));
-    if (value == NULL || CFGetTypeID(value) != CFDataGetTypeID()) {
-        return kAudioHardwareIllegalOperationError;
-    }
-    const OSStatus status = SetSlotMap((CFDataRef)value, &changed);
+    status = SetSlotMap((CFDataRef)value, &changed);
     if (status != kAudioHardwareNoError) {
         return status;
     }
@@ -1225,6 +2059,75 @@ static OSStatus SetSlotMapProperty(const AudioObjectPropertyAddress* address, UI
         // A change that touches neither IO nor the structure of the device, so the host is simply
         // notified. Called without holding the state mutex.
         host->PropertiesChanged(host, kObjectIDFeedDevice, 1, address);
+    }
+    return kAudioHardwareNoError;
+}
+
+// Sets the latency the app adds, a CFNumber of frames. It changes how the host times IO, so it is
+// applied by a configuration change that the host performs when it is safe.
+static OSStatus SetLatencyProperty(UInt32 dataSize, const void* data)
+{
+    CFTypeRef value = NULL;
+    SInt64 frames = 0;
+    const OSStatus status = TakeObjectValue(dataSize, data, CFNumberGetTypeID(), &value);
+    if (status != kAudioHardwareNoError) {
+        return status;
+    }
+    if (!CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &frames) || frames < 0
+        || frames > kMaxOutputLatency) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    pthread_mutex_lock(&gStateMutex);
+    const Boolean changed = gRequestedOutputLatency != (UInt32)frames;
+    gRequestedOutputLatency = (UInt32)frames;
+    pthread_mutex_unlock(&gStateMutex);
+    if (changed) {
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, SendLatencyChangeRequest);
+    }
+    return kAudioHardwareNoError;
+}
+
+// Sets the volume (as a scalar or in decibels) or the mute of the output device. The values are
+// only kept: the app hands them on to the device the sound plays on.
+static OSStatus SetControlProperty(const ObjectRef* control, const AudioObjectPropertyAddress* address,
+                                   UInt32 dataSize, const void* data)
+{
+    Boolean changed = false;
+    AudioObjectPropertyAddress changes[2];
+    UInt32 changeCount = 0;
+
+    if (control->control == kControlMute) {
+        UInt32 muted;
+        if (dataSize != sizeof(muted)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        memcpy(&muted, data, sizeof(muted));
+        pthread_mutex_lock(&gStateMutex);
+        changed = gMuted != (muted != 0 ? 1u : 0u);
+        gMuted = (muted != 0) ? 1 : 0;
+        pthread_mutex_unlock(&gStateMutex);
+        changes[changeCount++] = *address;
+    } else {
+        Float32 value;
+        if (dataSize != sizeof(value)) {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        memcpy(&value, data, sizeof(value));
+        const Float32 scalar = (address->mSelector == kAudioLevelControlPropertyScalarValue)
+                             ? ClampScalar(value) : DecibelsToScalar(value);
+        pthread_mutex_lock(&gStateMutex);
+        changed = gVolume != scalar;
+        gVolume = scalar;
+        pthread_mutex_unlock(&gStateMutex);
+        changes[changeCount++] = (AudioObjectPropertyAddress){
+            kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+        changes[changeCount++] = (AudioObjectPropertyAddress){
+            kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    }
+    const AudioServerPlugInHostRef host = atomic_load(&gHost);
+    if (changed && host != NULL) {
+        host->PropertiesChanged(host, control->control == kControlMute ? kObjectIDMuteControl : kObjectIDVolumeControl,
+                                changeCount, changes);
     }
     return kAudioHardwareNoError;
 }
@@ -1253,8 +2156,14 @@ static OSStatus Crosspoint_SetPropertyData(AudioServerPlugInDriverRef inDriver, 
         return kAudioHardwareIllegalOperationError;
     }
 
+    if (object.kind == kObjectKindControl) {
+        return SetControlProperty(&object, inAddress, inDataSize, inData);
+    }
     if (object.kind == kObjectKindDevice && inAddress->mSelector == kCrosspointDevicePropertySlotMap) {
         return SetSlotMapProperty(inAddress, inDataSize, inData);
+    }
+    if (object.kind == kObjectKindDevice && inAddress->mSelector == kCrosspointDevicePropertyLatency) {
+        return SetLatencyProperty(inDataSize, inData);
     }
     // The remaining settable properties accept exactly the value they already have.
     if (object.kind == kObjectKindDevice) {
@@ -1279,7 +2188,7 @@ static OSStatus Crosspoint_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
                                    UInt32 inClientID)
 {
     ObjectRef device;
-    UNUSED(inClientID);
+    Boolean slotsChanged = false;
     OSStatus status = ValidateDevice(inDriver, inDeviceObjectID, &device);
     if (status != kAudioHardwareNoError) {
         return status;
@@ -1289,22 +2198,38 @@ static OSStatus Crosspoint_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
     }
 
     pthread_mutex_lock(&gStateMutex);
-    const UInt32 deviceCount = atomic_load(&gLoop.deviceIOCount[device.role]);
-    const UInt32 totalCount = atomic_load(&gLoop.ioCount);
-    if (totalCount == UINT32_MAX) {
+    Loopback* const loop = &gLoops[LoopOf(device.role)];
+    const UInt32 deviceCount = atomic_load(&gDeviceIOCount[device.role]);
+    const UInt32 loopCount = atomic_load(&loop->ioCount);
+    if (loopCount == UINT32_MAX) {
         status = kAudioHardwareIllegalOperationError;
     } else {
-        if (totalCount == 0) {
-            // First IO while nothing runs: start a new timeline at "now" with an empty ring. No
-            // IO thread is running at this point.
-            LoopBeginRun(0);
-            atomic_fetch_add(&gLoop.clockSeed, 1);
-            atomic_store(&gLoop.anchorHostTime, HostTimeNow());
+        if (loopCount == 0) {
+            // First IO of the pair while neither device runs: start a new timeline at "now" with an
+            // empty ring. No IO thread of the pair is running at this point.
+            LoopBeginRun(loop, 0);
+            atomic_fetch_add(&loop->clockSeed, 1);
+            atomic_store(&loop->anchorHostTime, HostTimeNow());
         }
-        atomic_store(&gLoop.deviceIOCount[device.role], deviceCount + 1);
-        atomic_store(&gLoop.ioCount, totalCount + 1);
+        if (device.role == kRoleReturn && deviceCount == 0) {
+            atomic_store(&gReturnStarting, 1);
+        }
+        if (device.role == kRoleOutput && deviceCount == 0) {
+            // The output device's IO thread is not running, so a cycle that it began before it
+            // stopped and never finished is abandoned. It must not pass for a cycle of the new
+            // run, which can begin at the same sample time (on a new timeline, for one).
+            gOutputCycle.open = false;
+        }
+        if (device.role == kRoleOutput) {
+            slotsChanged = StartOutputClient(inClientID);
+        }
+        atomic_store(&gDeviceIOCount[device.role], deviceCount + 1);
+        atomic_store(&loop->ioCount, loopCount + 1);
     }
     pthread_mutex_unlock(&gStateMutex);
+    if (slotsChanged) {
+        Notify(&kAppSlotsChanged);
+    }
     return status;
 }
 
@@ -1312,27 +2237,34 @@ static OSStatus Crosspoint_StopIO(AudioServerPlugInDriverRef inDriver, AudioObje
                                   UInt32 inClientID)
 {
     ObjectRef device;
-    UNUSED(inClientID);
+    Boolean slotsChanged = false;
     OSStatus status = ValidateDevice(inDriver, inDeviceObjectID, &device);
     if (status != kAudioHardwareNoError) {
         return status;
     }
 
     pthread_mutex_lock(&gStateMutex);
-    const UInt32 deviceCount = atomic_load(&gLoop.deviceIOCount[device.role]);
+    const UInt32 deviceCount = atomic_load(&gDeviceIOCount[device.role]);
     if (deviceCount == 0) {
         status = kAudioHardwareNotRunningError;
     } else {
-        // ioCount is the sum of both device counts, so it is non-zero here. Nothing else needs to
-        // happen: once the Feed stops writing, the Mic runs past writeEnd and reads silence.
-        atomic_store(&gLoop.deviceIOCount[device.role], deviceCount - 1);
-        atomic_fetch_sub(&gLoop.ioCount, 1);
+        // The pair's count is the sum of both device counts, so it is non-zero here. Nothing else
+        // needs to happen: once the writer stops writing, the reader runs past writeEnd and reads
+        // silence.
+        if (device.role == kRoleOutput) {
+            slotsChanged = StopOutputClient(inClientID);
+        }
+        atomic_store(&gDeviceIOCount[device.role], deviceCount - 1);
+        atomic_fetch_sub(&gLoops[LoopOf(device.role)].ioCount, 1);
     }
     pthread_mutex_unlock(&gStateMutex);
+    if (slotsChanged) {
+        Notify(&kAppSlotsChanged);
+    }
     return status;
 }
 
-// Reports the most recent period boundary of the shared timeline. The result is a pure function of
+// Reports the most recent period boundary of the pair's timeline. The result is a pure function of
 // the anchor and the current host time, so both devices, and any number of callers, see the same
 // timeline without sharing any mutable clock state.
 static OSStatus Crosspoint_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
@@ -1348,18 +2280,19 @@ static OSStatus Crosspoint_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver,
     if (outSampleTime == NULL || outHostTime == NULL || outSeed == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    if (atomic_load(&gLoop.ioCount) == 0) {
+    const Loopback* const loop = &gLoops[LoopOf(device.role)];
+    if (atomic_load(&loop->ioCount) == 0) {
         return kAudioHardwareNotRunningError;
     }
 
-    const UInt64 anchor = atomic_load(&gLoop.anchorHostTime);
+    const UInt64 anchor = atomic_load(&loop->anchorHostTime);
     const UInt64 now = HostTimeNow();
     const UInt64 elapsed = (now > anchor) ? now - anchor : 0;
     // Each boundary is computed from the anchor rather than accumulated, so rounding never adds up.
     const UInt64 periods = (UInt64)((Float64)elapsed / gHostTicksPerPeriod);
     *outSampleTime = (Float64)periods * (Float64)kZeroTimeStampPeriod;
     *outHostTime = anchor + (UInt64)((Float64)periods * gHostTicksPerPeriod);
-    *outSeed = atomic_load(&gLoop.clockSeed);
+    *outSeed = atomic_load(&loop->clockSeed);
     return kAudioHardwareNoError;
 }
 
@@ -1376,9 +2309,21 @@ static OSStatus Crosspoint_WillDoIOOperation(AudioServerPlugInDriverRef inDriver
     if (outWillDo == NULL || outWillDoInPlace == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    // The Mic only fills input buffers, the Feed only consumes the finished mix.
-    *outWillDo = (device.role == kRoleMic) ? (inOperationID == kAudioServerPlugInIOOperationReadInput)
-                                           : (inOperationID == kAudioServerPlugInIOOperationWriteMix);
+    // The readers only fill input buffers, the Feed only consumes the finished mix, and the output
+    // device takes every client's sound before the mix and closes the cycle with the mix.
+    switch (device.role) {
+    case kRoleMic:
+    case kRoleReturn:
+        *outWillDo = inOperationID == kAudioServerPlugInIOOperationReadInput;
+        break;
+    case kRoleFeed:
+        *outWillDo = inOperationID == kAudioServerPlugInIOOperationWriteMix;
+        break;
+    case kRoleOutput:
+        *outWillDo = inOperationID == kAudioServerPlugInIOOperationProcessOutput
+                  || inOperationID == kAudioServerPlugInIOOperationWriteMix;
+        break;
+    }
     *outWillDoInPlace = true;
     return kAudioHardwareNoError;
 }
@@ -1413,14 +2358,33 @@ static OSStatus Crosspoint_DoIOOperation(AudioServerPlugInDriverRef inDriver, Au
         return kAudioHardwareIllegalOperationError;
     }
 
-    if (device.role == kRoleFeed && inOperationID == kAudioServerPlugInIOOperationWriteMix) {
-        LoopWrite(inIOCycleInfo->mOutputTime.mSampleTime, ioMainBuffer, inIOBufferFrameSize);
-    } else if (device.role == kRoleMic && inOperationID == kAudioServerPlugInIOOperationReadInput) {
-        // The slot is looked up once per buffer, so a buffer never mixes two slots when the map
-        // changes; the change takes effect with the client's next buffer.
-        UInt32 slot = 0;
-        const Boolean hasSlot = SlotForClient(inClientID, &slot);
-        LoopRead(inIOCycleInfo->mInputTime.mSampleTime, hasSlot, slot, ioMainBuffer, inIOBufferFrameSize);
+    switch (device.role) {
+    case kRoleFeed:
+        if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
+            LoopWrite(&gLoops[kLoopMic], inIOCycleInfo->mOutputTime.mSampleTime, ioMainBuffer, inIOBufferFrameSize);
+        }
+        break;
+    case kRoleMic:
+        if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
+            // The slot is looked up once per buffer, so a buffer never mixes two slots when the map
+            // changes; the change takes effect with the client's next buffer.
+            UInt32 slot = 0;
+            const Boolean hasSlot = SlotForClient(inClientID, &slot);
+            MicRead(inIOCycleInfo->mInputTime.mSampleTime, hasSlot, slot, ioMainBuffer, inIOBufferFrameSize);
+        }
+        break;
+    case kRoleOutput:
+        if (inOperationID == kAudioServerPlugInIOOperationProcessOutput) {
+            OutputAdd(inClientID, inIOCycleInfo->mOutputTime.mSampleTime, ioMainBuffer, inIOBufferFrameSize);
+        } else if (inOperationID == kAudioServerPlugInIOOperationWriteMix) {
+            OutputPublish(inIOCycleInfo->mOutputTime.mSampleTime, inIOBufferFrameSize);
+        }
+        break;
+    case kRoleReturn:
+        if (inOperationID == kAudioServerPlugInIOOperationReadInput) {
+            ReturnRead(inIOCycleInfo->mInputTime.mSampleTime, ioMainBuffer, inIOBufferFrameSize);
+        }
+        break;
     }
     // Any other operation was declined in WillDoIOOperation; should the host run one anyway, the
     // buffer is left untouched rather than failing the IO cycle.

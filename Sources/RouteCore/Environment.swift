@@ -76,11 +76,15 @@ public struct AppDescriptor: Equatable, Sendable, Identifiable {
     public var name: String
     /// Currently producing audio.
     public var isPlaying: Bool
+    /// Plays straight to a device it picked itself, past Crosspoint's
+    /// output: it can only be controlled through a tap.
+    public var playsDirect: Bool
 
-    public init(id: EndpointID, name: String, isPlaying: Bool) {
+    public init(id: EndpointID, name: String, isPlaying: Bool, playsDirect: Bool = false) {
         self.id = id
         self.name = name
         self.isPlaying = isPlaying
+        self.playsDirect = playsDirect
     }
 }
 
@@ -97,6 +101,8 @@ public struct Environment: Equatable, Sendable {
     /// An older Crosspoint driver is installed that cannot give each app
     /// its own mix.
     public var driverNeedsUpdate = false
+    /// Crosspoint's output device is there: apps play through Crosspoint.
+    public var hasOutputDevice = false
     public var defaultOutputUID: String?
     public var defaultInputUID: String?
     public var apps: [AppDescriptor] = []

@@ -86,6 +86,16 @@ struct ProcessCatalog {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// The app a process belongs to, for a process that just started playing
+    /// into Crosspoint's output and may not be listed yet. It counts as heard
+    /// from now on.
+    mutating func appID(forPID pid: pid_t) -> EndpointID? {
+        guard pid > 0, pid != getpid(), let identity = identity(for: pid) else { return nil }
+        let id = EndpointID.app(identity.key)
+        heard.insert(id)
+        return id
+    }
+
     /// An app recording from a device, with the processes doing it.
     struct Recorder {
         var key: String

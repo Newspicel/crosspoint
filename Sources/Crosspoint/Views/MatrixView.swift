@@ -713,9 +713,9 @@ private struct AddAppButton: View {
                     Text("In the app, choose Crosspoint Mic as its microphone. In Discord that is Voice & Video, Input Device.")
                     Text("While the app is recording, it gets its own column here. Every app hears only what you pin to its column, and starts out with your microphone.")
                 } else if model.driverNeedsUpdate {
-                    Text("This needs the new Crosspoint Mic driver. The update button is at the bottom of this panel.")
+                    Text("This needs the new Crosspoint driver. The update button is at the bottom of this panel.")
                 } else {
-                    Text("This needs the Crosspoint Mic driver, a microphone that carries whatever you pin to it. Apps record from it like from any other microphone.")
+                    Text("This needs the Crosspoint driver. It brings Crosspoint Mic, a microphone that carries whatever you pin to it. Apps record from it like from any other microphone.")
                     Button("Open the setup guide") {
                         showing = false
                         openSetup()

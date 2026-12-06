@@ -235,7 +235,7 @@ final class AppModel {
     /// Meters run only while someone can see them, and only if wanted: they
     /// are what makes macOS show its recording indicator when the panel opens.
     private func updateMetering() {
-        engine?.setMetering(panelVisible && state.levelMeters && capturePermission == .authorized)
+        engine?.setMetering(panelVisible && state.levelMeters)
     }
 
     /// The colour picked in Settings, `nil` for the system's own.
@@ -630,7 +630,7 @@ final class AppModel {
         guard engine != nil else { return }
         switch kind {
         case .app:
-            if capturePermission == .notDetermined { requestCapturePermission() }
+            break   // asked for only when an app plays past Crosspoint (appsPastCrosspoint)
         case .input:
             if microphonePermission == .notDetermined { requestMicrophonePermission() }
         }
@@ -805,6 +805,17 @@ final class AppModel {
     var hasVirtualMicrophones: Bool { environment.virtualMic != nil }
     /// An older driver is installed that cannot give each app its own mix.
     var driverNeedsUpdate: Bool { environment.driverNeedsUpdate }
+
+    /// Apps play through Crosspoint's output device.
+    var hasOutputDevice: Bool { environment.hasOutputDevice }
+
+    /// Apps with settings of their own that play straight to a device they
+    /// picked themselves. Crosspoint reaches them only with the permission
+    /// to capture other apps' sound.
+    var appsPastCrosspoint: [String] {
+        let managed = Set(plan.sources.filter(\.managed).map(\.id))
+        return environment.apps.filter { $0.playsDirect && managed.contains($0.id) }.map(\.name)
+    }
 
     /// The icon says what the thing is (a laptop, a phone, earbuds) before
     /// it says which way the sound goes; the section already tells that.

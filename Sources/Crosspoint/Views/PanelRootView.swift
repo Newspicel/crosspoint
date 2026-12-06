@@ -39,11 +39,13 @@ struct PanelRootView: View {
                     .frame(maxHeight: 660)
 
                     VStack(spacing: 6) {
-                        if model.capturePermission == .notDetermined || model.capturePermission == .denied {
-                            PermissionNotice(model: model)
+                        if !SystemIntegration.isDriverInstalled {
+                            DriverNotice(update: false)
+                        } else if model.driverNeedsUpdate {
+                            DriverNotice(update: true)
                         }
-                        if model.driverNeedsUpdate {
-                            DriverUpdateNotice()
+                        if !model.appsPastCrosspoint.isEmpty, model.capturePermission != .authorized {
+                            PermissionNotice(model: model)
                         }
                         if model.microphonePermission == .denied,
                            model.plan.sources.contains(where: { $0.kind == .input && !$0.routes.isEmpty }) {
@@ -91,10 +93,13 @@ private struct PermissionNotice: View {
     var model: AppModel
 
     var body: some View {
-        Notice(title: "Crosspoint can't hear your apps yet",
-               detail: model.capturePermission == .denied
-                   ? "Turn on System Audio Recording for Crosspoint in Privacy & Security."
-                   : "Allow audio capture to change app volume and routing.") {
+        let names = model.appsPastCrosspoint
+        let one = names.count == 1
+        let allow = model.capturePermission == .denied
+            ? "turn on System Audio Recording for Crosspoint in Privacy & Security"
+            : "allow audio capture"
+        Notice(title: "\(Self.list(names)) \(one ? "plays" : "play") to a device of \(one ? "its" : "their") own",
+               detail: "Set \(one ? "its" : "their") output to Crosspoint in \(one ? "its" : "their") settings, or \(allow) to control \(one ? "it" : "them") here.") {
             if model.capturePermission == .denied {
                 Button("Open Privacy Settings") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
@@ -111,15 +116,27 @@ private struct PermissionNotice: View {
     }
 }
 
-/// Shown while the driver from before per-app mixes is still installed.
-private struct DriverUpdateNotice: View {
+extension PermissionNotice {
+    /// "Discord", "Discord and Zoom", "Discord, Zoom and OBS".
+    static func list(_ names: [String]) -> String {
+        guard names.count > 1 else { return names.first ?? "" }
+        return names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+    }
+}
+
+/// Shown while the driver is missing, or a driver from before per-app mixes
+/// or the output device is still installed.
+private struct DriverNotice: View {
+    var update: Bool
     @State private var working = false
     @State private var problem: String?
 
     var body: some View {
-        Notice(title: "The Crosspoint Mic driver needs an update",
-               detail: problem ?? "The new one gives every app that records Crosspoint Mic its own mix. Asks for your password; sound pauses for a second.") {
-            Button(working ? "Updating…" : "Update driver…") {
+        Notice(title: update ? "The Crosspoint driver needs an update" : "Install the Crosspoint driver",
+               detail: problem ?? (update
+                   ? "With the new one, apps play into Crosspoint itself: no sound slips out before it is routed, and nothing runs while nothing plays. Asks for your password; sound pauses for a second."
+                   : "Apps play through it, so Crosspoint can set their volume and send them anywhere. Asks for your password; sound pauses for a second.")) {
+            Button(working ? (update ? "Updating…" : "Installing…") : (update ? "Update driver…" : "Install driver…")) {
                 working = true
                 Task {
                     problem = await SystemIntegration.installDriver()

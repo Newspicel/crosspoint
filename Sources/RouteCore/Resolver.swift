@@ -162,6 +162,22 @@ public enum Resolver {
                 channelMode: settings.channelMode, routes: untouched ? [] : routes))
         }
 
+        // Apps with settings of their own that are not listed right now. The
+        // platform may hear one start before it is listed, and then already
+        // knows where its sound belongs.
+        let listed = Set(environment.apps.map(\.id))
+        for (id, settings) in state.sources.sorted(by: { $0.key.rawValue < $1.key.rawValue })
+        where id.appKey != nil && !listed.contains(id) && !settings.isDefault {
+            let routes = deviceRoutes(for: id, kind: .app)
+            let untouched = !settings.muted && settings.channelMode == .stereo
+                && routes.count == 1 && routes[0].listener == nil
+                && routes[0].deviceUID == environment.defaultOutputUID
+                && routes[0].gain == 1
+            plan.sources.append(SourcePlan(
+                id: id, kind: .app, captureDeviceUID: nil, managed: !untouched,
+                channelMode: settings.channelMode, routes: untouched ? [] : routes))
+        }
+
         var inputSources: [(EndpointID, String?)] = [(.primaryInput, plan.primaryInputUID)]
         // The virtual mic is a way out, not a source: recording it back into
         // the matrix would only loop our own mixes. The system microphone
