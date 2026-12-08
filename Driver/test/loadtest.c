@@ -3666,6 +3666,82 @@ static SInt64 TestOutputRestart(SInt64 t, SlotModel* model)
     return PlayAndExpect(t, 10, players, (int)COUNT(players), &mix, "the players of the concurrency test");
 }
 
+
+// The host runs the output device in cycles of its own size, while each client hands over its sound
+// in buffers of the size it asked for: a browser 480 frames, most other apps 512. Those buffers do
+// not line up with the device's cycles, and each comes once, in the first cycle that needs it, with
+// the sample time of its own first frame. Every client still has to arrive whole on its slot.
+// 'next' holds where each client's next buffer begins; a client never plays the same frames twice.
+static SInt64 PlayMixedSizes(SInt64 t, int cycles, UInt32 deviceFrames, const Player* players, const UInt32* clientFrames,
+                             SInt64* next, int count, const SlotMix* mix, const char* what)
+{
+    Float32 buffer[2048 * kOutputChannels];
+    for (int cycle = 0; cycle < cycles; ++cycle, t += deviceFrames) {
+        for (int p = 0; p < count; ++p) {
+            const int index = (p + cycle) % count;
+            const Player* const player = &players[index];
+            while (next[index] < t + (SInt64)deviceFrames) {
+                const UInt32 frames = clientFrames[index];
+                for (UInt32 i = 0; i < frames; ++i) {
+                    for (int channel = 0; channel < kOutputChannels; ++channel) {
+                        buffer[i * kOutputChannels + (UInt32)channel] = Signal(player->signal, next[index] + i, channel);
+                    }
+                }
+                const OSStatus status = RunOperation(kRoleOutput, player->client, kAudioServerPlugInIOOperationProcessOutput,
+                                                     (Float64)next[index], buffer, frames);
+                CHECK(status == kAudioHardwareNoError, "%s: ProcessOutput of client %u at %lld failed with %d", what,
+                      (unsigned)player->client, (long long)next[index], (int)status);
+                next[index] += frames;
+            }
+        }
+        FillJunk(buffer, deviceFrames * kOutputChannels);
+        CHECK(RunOperation(kRoleOutput, kAudioServerPlugInHostClientID, kAudioServerPlugInIOOperationWriteMix, (Float64)t, buffer,
+                           deviceFrames) == kAudioHardwareNoError, "%s: WriteMix at %lld failed", what, (long long)t);
+        ExpectReturn(t, deviceFrames, mix, what);
+        if (cycle >= 4) {
+            ExpectReturn(t - 3 * (SInt64)deviceFrames, deviceFrames, mix, what);
+        }
+    }
+    return t;
+}
+
+static SInt64 TestMixedBufferSizes(SInt64 t)
+{
+    const Player players[] = { { kOutA1, kSigA1 }, { kOutA2, kSigA2 }, { kOutB, kSigB }, { kOutUnknown, kSigUnknown }, { kOutW, kSigW } };
+    SlotMix mix;
+    memset(&mix, 0, sizeof(mix));
+    mix.slot[0] = SIG(kSigUnknown);
+    mix.slot[1] = SIG(kSigA1) | SIG(kSigA2);
+    mix.slot[2] = SIG(kSigB);
+    mix.slot[4] = SIG(kSigW);
+    const UInt32 sizes[] = { 480, 512, 441, 1024, 256 };
+    SInt64 next[COUNT(players)];
+    for (size_t p = 0; p < COUNT(players); ++p) {
+        next[p] = t;
+    }
+    t = PlayMixedSizes(t, 200, 480, players, sizes, next, (int)COUNT(players), &mix, "clients of mixed buffer sizes, device at 480");
+    // The device's cycle changes with the clients that play; a new size continues the same run.
+    t = PlayMixedSizes(t, 200, 512, players, sizes, next, (int)COUNT(players), &mix, "clients of mixed buffer sizes, device at 512");
+
+    // The device skips ahead by a cycle and a bit: a hole, and what the clients played ahead into
+    // the cycle after it is heard.
+    const SInt64 hole = t;
+    t += 512 + 100;
+    for (size_t p = 0; p < COUNT(players); ++p) {
+        if (next[p] < t) {
+            next[p] = t;
+        }
+    }
+    t = PlayMixedSizes(t, 50, 480, players, sizes, next, (int)COUNT(players), &mix, "clients of mixed buffer sizes, after a skipped cycle");
+    ExpectReturnSilence(hole, 512, "the cycle the device skipped among mixed buffer sizes");
+
+    // Back to cycles of the usual size, for the tests after this one, after another hole that
+    // lies beyond everything the clients played ahead.
+    SInt64 resume = t + 2048;
+    resume = ((resume + kCycleFrames - 1) / kCycleFrames) * kCycleFrames;
+    return PlayAndExpect(resume, 5, players, (int)COUNT(players), &mix, "same-size cycles after mixed sizes");
+}
+
 //==================================================================================================
 // Concurrency
 //
@@ -4466,6 +4542,7 @@ int main(int argc, char** argv)
     t = TestPreroll(t);
     t = TestOutputOddities(t);
     t = TestOutputRestart(t, &model);
+    t = TestMixedBufferSizes(t);
 
     printf("[io: concurrency]\n");
     TestConcurrency();

@@ -359,15 +359,28 @@ typedef struct {
 static ReturnClient gReturnClients[kMaxReturnClients];
 static _Atomic UInt32 gReturnClientCount = 0;
 
-// The writing side of the output loop, touched only by the output device's IO thread. A cycle is
-// opened by the first client that plays in it and published by WriteMix.
+// The writing side of the output loop, touched only by the output device's IO thread.
+//
+// The host runs the device in cycles of one size, but hands each client's sound over in buffers of
+// the size that client asked for (a browser 480 frames, most apps 512), with the sample time of the
+// buffer's own first frame. Those buffers do not line up with the device's cycles: one arrives in
+// the first cycle that needs any of it and reaches into the next. So clients add their sound at its
+// own sample times, ahead of what is published, into frames that were silenced beforehand; the
+// device's WriteMix, which comes after every client's sound for its cycle, publishes the cycle.
+//
+// While a run is going on, the frames in [writeEnd, cleared) have been silenced for this run and
+// hold whatever clients added there since.
 typedef struct {
-    Boolean open;
-    SInt64  start;
-    SInt64  end;
-} WriteCycle;
+    Boolean running;
+    SInt64  cleared;
+} OutputWriter;
 
-static WriteCycle gOutputCycle;
+static OutputWriter gOutputWriter;
+
+// How far ahead of what is published a client may play: far more than any buffer, and little
+// enough that the published audio keeps the preroll's worth of history.
+enum { kMaxOutputLead = kRingFrames / 2 };
+_Static_assert(kMaxPrerollFrames + kMaxOutputLead <= kRingFrames, "a client playing ahead must leave the preroll intact");
 
 // The reading side of the output loop. gReturnStarting is set when the Return starts IO and taken
 // by its first read, which then decides how far behind the Return reads (gReturnDelay, only
@@ -963,50 +976,75 @@ static void MicRead(Float64 sampleTime, Boolean hasSlot, UInt32 slot, Float32* d
     LoopRead(&gLoops[kLoopMic], start, slot * kMicChannelCount, kMicChannelCount, destination, frameCount);
 }
 
-// Output side, called by each client's ProcessOutput and by WriteMix: makes sure the frames of the
-// current cycle are claimed and silent before the first client adds to them. A new cycle (another
-// start time) opens a new range; a longer buffer than the cycle's extends it. False if the cycle
-// cannot be stored.
-static Boolean OutputCycleEnsure(Float64 sampleTime, UInt32 frameCount, SInt64* outStart)
+// Output side: begins a new run of the output loop at 'frame'. Nothing before it can be heard.
+static void OutputBeginRun(SInt64 frame)
 {
-    Loopback* const loop = &gLoops[kLoopApps];
-    WriteCycle* const cycle = &gOutputCycle;
-    SInt64 start;
-    if (!FrameFromSampleTime(sampleTime, &start) || start < 0 || frameCount > kRingFrames / 2) {
-        return false;
-    }
-    const SInt64 end = start + (SInt64)frameCount;
-    if (!cycle->open || cycle->start != start) {
-        LoopContinue(loop, start);
-        LoopReserve(loop, end);
-        ZeroRing(loop, start, end - start);
-        *cycle = (WriteCycle){ .open = true, .start = start, .end = end };
-    } else if (end > cycle->end) {
-        LoopReserve(loop, end);
-        ZeroRing(loop, cycle->end, end - cycle->end);
-        cycle->end = end;
-    }
-    *outStart = start;
-    return true;
+    LoopBeginRun(&gLoops[kLoopApps], frame);
+    gOutputWriter = (OutputWriter){ .running = true, .cleared = frame };
 }
 
-// Output side: one client's sound, into its slot.
+// Output side: silences the frames of the run up to 'end' that are not silenced yet. Requires
+// end - writeEnd <= kMaxOutputLead.
+static void OutputClearTo(SInt64 end)
+{
+    Loopback* const loop = &gLoops[kLoopApps];
+    OutputWriter* const writer = &gOutputWriter;
+    if (end > writer->cleared) {
+        LoopReserve(loop, end);
+        ZeroRing(loop, writer->cleared, end - writer->cleared);
+        writer->cleared = end;
+    }
+}
+
+// Output side, a client's ProcessOutput: its sound, into its slot, at its own sample times. Frames
+// that are published already are final; a buffer that arrives too late for them loses that part.
 static void OutputAdd(UInt32 clientID, Float64 sampleTime, const Float32* source, UInt32 frameCount)
 {
     SInt64 start;
-    if (OutputCycleEnsure(sampleTime, frameCount, &start)) {
-        AddToRing(&gLoops[kLoopApps], start, SlotForOutputClient(clientID), source, frameCount);
+    if (!FrameFromSampleTime(sampleTime, &start) || start < 0 || frameCount > kMaxOutputLead) {
+        return;
     }
+    const SInt64 end = start + (SInt64)frameCount;
+    SInt64 published = atomic_load(&gLoops[kLoopApps].writeEnd);
+    if (!gOutputWriter.running || end - published > kMaxOutputLead || published - start > kMaxOutputLead) {
+        // The first sound of a run, or one far away from it: the timeline jumped.
+        OutputBeginRun(start);
+        published = start;
+    }
+    const SInt64 first = (start > published) ? start : published;
+    if (first >= end) {
+        return;
+    }
+    OutputClearTo(end);
+    AddToRing(&gLoops[kLoopApps], first, SlotForOutputClient(clientID), source + (first - start) * kOutputChannelCount,
+              end - first);
 }
 
-// Output side, once per cycle after every client: makes the cycle visible to the Return.
+// Output side, the device's WriteMix, after every client's sound for its cycle: makes the cycle
+// visible to the Return. A cycle that does not continue the one before (the device skipped one, or
+// the timeline jumped) begins a new run, and what came before it is gone. After a skip forward,
+// what clients played ahead for this cycle and later stays; after a jump back it would be added to
+// a second time, so it goes too.
 static void OutputPublish(Float64 sampleTime, UInt32 frameCount)
 {
     SInt64 start;
-    if (OutputCycleEnsure(sampleTime, frameCount, &start)) {
-        atomic_store(&gLoops[kLoopApps].writeEnd, start + (SInt64)frameCount);
-        gOutputCycle.open = false;
+    if (!FrameFromSampleTime(sampleTime, &start) || start < 0 || frameCount > kMaxOutputLead) {
+        return;
     }
+    Loopback* const loop = &gLoops[kLoopApps];
+    OutputWriter* const writer = &gOutputWriter;
+    const SInt64 end = start + (SInt64)frameCount;
+    if (!writer->running || start != atomic_load(&loop->writeEnd)) {
+        const Boolean keepAhead = writer->running && start > atomic_load(&loop->writeEnd) && writer->cleared > start
+                               && writer->cleared - start <= kMaxOutputLead;
+        const SInt64 cleared = writer->cleared;
+        OutputBeginRun(start);
+        if (keepAhead) {
+            writer->cleared = cleared;
+        }
+    }
+    OutputClearTo(end);
+    atomic_store(&loop->writeEnd, end);
 }
 
 // Return side: how many frames from 'first' on, at most 'limit', are silent on every channel.
@@ -2215,10 +2253,10 @@ static OSStatus Crosspoint_StartIO(AudioServerPlugInDriverRef inDriver, AudioObj
             atomic_store(&gReturnStarting, 1);
         }
         if (device.role == kRoleOutput && deviceCount == 0) {
-            // The output device's IO thread is not running, so a cycle that it began before it
-            // stopped and never finished is abandoned. It must not pass for a cycle of the new
-            // run, which can begin at the same sample time (on a new timeline, for one).
-            gOutputCycle.open = false;
+            // The output device's IO thread is not running, so whatever clients played ahead
+            // before it stopped is abandoned. It must not pass for sound of the new run, which can
+            // begin at the same sample times (on a new timeline, for one).
+            gOutputWriter.running = false;
         }
         if (device.role == kRoleOutput) {
             slotsChanged = StartOutputClient(inClientID);
