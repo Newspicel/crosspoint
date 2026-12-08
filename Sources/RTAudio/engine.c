@@ -186,6 +186,8 @@ static inline void filter_apply(const float *frames, const float *a, const float
 // cents, and only while catching up. Settled, the bend is the drift itself.
 #define CP_MAX_CORRECTION 0.002
 #define CP_MAX_DRIFT 0.0015
+// Quieter than this is silence that a replaying route may skip: -100 dBFS.
+#define CP_SILENT 1.0e-5f
 // A resampling route moves its position this much per frame towards the
 // next whole sample when it wants to copy again.
 #define CP_GLIDE 2e-5
@@ -207,6 +209,12 @@ struct cp_route {
     _Atomic uint32_t underruns;
     _Atomic int exact;
     _Atomic uint32_t lock_losses;
+    // Replaying: frames of room kept for what the source played before the
+    // route was attached; set until the writer has put them in, and how many
+    // it put in, which the reader takes when it starts.
+    uint32_t replay_room;
+    _Atomic int replay_pending;
+    _Atomic uint32_t replayed;
 
     // Reader-only state.
     float gain;
@@ -219,6 +227,9 @@ struct cp_route {
     uint32_t losses_in_a_row;
     double frames_locked;
     double frames_resampling;
+    // Frames the route plays behind its cushion because it replayed the
+    // start of a sound. Given back in silence.
+    int64_t extra;
     float window[CP_FILTER_MAX_HALF * 4]; // a filter's worth of frames, for where the ring wraps
 };
 
@@ -229,6 +240,11 @@ static uint32_t next_power_of_two(uint32_t value) {
 }
 
 cp_route *cp_route_create(double source_rate, double sink_rate, uint32_t target_fill_frames) {
+    return cp_route_create_replaying(source_rate, sink_rate, target_fill_frames, 0);
+}
+
+cp_route *cp_route_create_replaying(double source_rate, double sink_rate, uint32_t target_fill_frames,
+                                    uint32_t replay_frames) {
     if (source_rate <= 0 || sink_rate <= 0) return NULL;
     cp_route *route = calloc(1, sizeof(cp_route));
     if (!route) return NULL;
@@ -245,7 +261,9 @@ cp_route *cp_route_create(double source_rate, double sink_rate, uint32_t target_
     // held on top of the latency asked for.
     route->target = target_fill_frames + route->filter->half;
     // Room for the hard limit (3x target) and a full writer block on top.
-    route->capacity = next_power_of_two(route->target * 4 + 4 * CP_BLOCK);
+    route->capacity = next_power_of_two(route->target * 4 + 4 * CP_BLOCK + replay_frames);
+    route->replay_room = replay_frames;
+    atomic_init(&route->replay_pending, replay_frames > 0);
     route->mask = route->capacity - 1;
     route->data = calloc((size_t)route->capacity * 2, sizeof(float));
     if (!route->data) {
@@ -293,19 +311,25 @@ uint32_t cp_route_lock_losses(const cp_route *route) {
 
 // Writer side. Drops what does not fit: a full ring means the reader is
 // gone or stalled, and it will resynchronise when it comes back.
-static void route_write(cp_route *route, const float *frames, uint32_t count) {
-    uint64_t write = atomic_load_explicit(&route->write_pos, memory_order_relaxed);
+// Copies frames in at 'write' without publishing them. Returns how many fit.
+static uint32_t route_put(cp_route *route, uint64_t write, const float *frames, uint32_t count) {
     uint64_t read = atomic_load_explicit(&route->read_pos, memory_order_acquire);
     uint32_t space = route->capacity - (uint32_t)(write - read);
     if (count > space) count = space;
-    if (count == 0) return;
+    if (count == 0) return 0;
 
     uint32_t index = (uint32_t)write & route->mask;
     uint32_t first = route->capacity - index;
     if (first > count) first = count;
     memcpy(route->data + (size_t)index * 2, frames, (size_t)first * 2 * sizeof(float));
     memcpy(route->data, frames + (size_t)first * 2, (size_t)(count - first) * 2 * sizeof(float));
-    atomic_store_explicit(&route->write_pos, write + count, memory_order_release);
+    return count;
+}
+
+static void route_write(cp_route *route, const float *frames, uint32_t count) {
+    uint64_t write = atomic_load_explicit(&route->write_pos, memory_order_relaxed);
+    count = route_put(route, write, frames, count);
+    if (count > 0) atomic_store_explicit(&route->write_pos, write + count, memory_order_release);
 }
 
 // How long a route that lost its lock resamples before it tries to copy
@@ -334,19 +358,28 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
             memset(out, 0, (size_t)frames * 2 * sizeof(float));
             return;
         }
-        read = write - (uint64_t)target;
-        available = target;
+        // A route that replays the start of a sound plays all of it, from
+        // the oldest frame, and gives the delay back in silence.
+        const uint32_t replayed = atomic_exchange_explicit(&route->replayed, 0, memory_order_acquire);
+        route->extra = 0;
+        if (replayed > 0 && available > target) {
+            route->extra = available - target;
+        } else {
+            read = write - (uint64_t)target;
+            available = target;
+        }
         route->primed = 1;
         route->frac = 0;
-        route->average_fill = (double)target;
-        route->low_water = (double)target;
+        route->average_fill = (double)available;
+        route->low_water = (double)available;
         // A fresh start is on a whole sample, so it can copy.
         route->locked = route->lockable;
         route->frames_locked = 0;
-    } else if (available > target * 3) {
+    } else if (available > target * 3 + route->extra) {
         // Far too much latency (the reader was stalled): jump ahead.
         read = write - (uint64_t)target;
         available = target;
+        route->extra = 0;
         route->average_fill = (double)target;
         route->low_water = (double)target;
         route->frac = 0;
@@ -354,11 +387,32 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         route->frames_locked = 0;
     }
 
+    // Give back the delay of a replayed start wherever it is silent: what is
+    // skipped is silence, so nothing of the sound is lost. Copying routes
+    // play the frame in the middle of the filter, so that is where it looks.
+    if (route->extra > 0) {
+        int64_t skip = 0;
+        const int64_t keep = (int64_t)frames + taps + CP_LOCK_GUARD;
+        while (skip < route->extra && available - skip > keep) {
+            const uint32_t index = (uint32_t)(read + centre + (uint64_t)skip) & route->mask;
+            const float l = route->data[(size_t)index * 2];
+            const float r = route->data[(size_t)index * 2 + 1];
+            if (fabsf(l) >= CP_SILENT || fabsf(r) >= CP_SILENT) break;
+            skip++;
+        }
+        read += (uint64_t)skip;
+        available -= skip;
+        route->extra -= skip;
+        route->average_fill -= (double)skip;
+        route->low_water -= (double)skip;
+    }
+    const int64_t held = target + route->extra;
+
     // The fill, smoothed over about a second. Block sizes make it jump up
     // and down from call to call; only its trend says anything.
     const double seconds = (double)frames / route->sink_rate;
     route->average_fill += (seconds < 1.0 ? seconds : 1.0) * ((double)available - route->average_fill);
-    const double error = (route->average_fill - (double)target) / (double)target;
+    const double error = (route->average_fill - (double)held) / (double)target;
     // The lowest the fill gets, which is what decides whether it runs dry.
     // Falls at once, recovers over about a second.
     route->low_water += (double)frames;
@@ -370,7 +424,7 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         // Copying holds no fill: it only works while the two sides stay in
         // step. Give it up before the cushion runs out, or grows too long.
         if (available < (int64_t)frames + taps + CP_LOCK_GUARD
-            || route->average_fill > (double)target + excess) {
+            || route->average_fill > (double)held + excess) {
             route->locked = 0;
             route->frames_resampling = 0;
             // A lock that held for ten minutes was not a failed attempt.
@@ -534,20 +588,69 @@ static inline void raise_peak(_Atomic float *peak, float value) {
 // playing and above the dither some apps add to it.
 #define CP_AUDIBLE 1.0e-4f
 
+// A run of sound starts after this much silence (100 ms at 48 kHz), and a
+// replay begins this far before its first audible block, for the part of
+// the attack that is quieter than CP_AUDIBLE.
+#define CP_RUN_GAP 4800
+#define CP_RUN_LEAD 256
+
 struct cp_source {
     route_slot routes[CP_MAX_ROUTES];
     _Atomic int channel_mode;
     _Atomic float peak;
     _Atomic uint64_t heard;
     float scratch[CP_BLOCK * 2];
+
+    // Writer-only: the last frames written, so that a route attached late
+    // can start with the sound that is playing (cp_route_create_replaying).
+    float *history;        // interleaved stereo, NULL without a history
+    uint32_t history_mask; // frames - 1, a power of two
+    uint64_t position;     // frames written so far
+    uint64_t run_start;    // where the latest run of sound began
+    uint32_t quiet;        // frames of silence since the last sound
+    int has_run;
 };
 
 cp_source *cp_source_create(void) {
     return calloc(1, sizeof(cp_source));
 }
 
+cp_source *cp_source_create_with_history(uint32_t frames) {
+    cp_source *source = cp_source_create();
+    if (!source || frames == 0) return source;
+    const uint32_t size = next_power_of_two(frames);
+    source->history = calloc((size_t)size * 2, sizeof(float));
+    if (!source->history) {
+        free(source);
+        return NULL;
+    }
+    source->history_mask = size - 1;
+    source->quiet = CP_RUN_GAP;
+    return source;
+}
+
 void cp_source_destroy(cp_source *source) {
+    if (!source) return;
+    free(source->history);
     free(source);
+}
+
+// Audio thread. Puts the current run of sound into a route that was just
+// attached, if it began recently enough for the history and the route to
+// hold all of it, and publishes it with the block that follows.
+static uint32_t source_replay(cp_source *source, cp_route *route, uint64_t write) {
+    if (!source->history || !source->has_run || route->replay_room == 0) return 0;
+    const uint64_t length = source->position - source->run_start;
+    if (length == 0 || length > (uint64_t)source->history_mask + 1 || length > route->replay_room) return 0;
+    const uint32_t size = source->history_mask + 1;
+    const uint32_t from = (uint32_t)source->run_start & source->history_mask;
+    uint32_t first = size - from;
+    if (first > length) first = (uint32_t)length;
+    uint32_t put = route_put(route, write, source->history + (size_t)from * 2, first);
+    if (put == first && length > first) {
+        put += route_put(route, write + put, source->history, (uint32_t)length - first);
+    }
+    return put;
 }
 
 int cp_source_attach(cp_source *source, cp_route *route) {
@@ -596,10 +699,46 @@ void cp_source_write(cp_source *source, const float *left, size_t left_stride,
         raise_peak(&source->peak, peak);
         if (peak > CP_AUDIBLE) atomic_fetch_add_explicit(&source->heard, 1, memory_order_relaxed);
 
+        if (source->history) {
+            if (peak > CP_AUDIBLE) {
+                if (source->quiet >= CP_RUN_GAP) {
+                    const uint64_t lead = source->position < CP_RUN_LEAD ? source->position : CP_RUN_LEAD;
+                    source->run_start = source->position - lead;
+                    source->has_run = 1;
+                }
+                source->quiet = 0;
+            } else if (source->quiet < CP_RUN_GAP) {
+                source->quiet += count;
+            }
+        }
+
         for (int slot = 0; slot < CP_MAX_ROUTES; slot++) {
             cp_route *route = atomic_load_explicit(&source->routes[slot], memory_order_seq_cst);
-            if (route) route_write(route, scratch, count);
+            if (!route) continue;
+            if (atomic_load_explicit(&route->replay_pending, memory_order_relaxed)) {
+                atomic_store_explicit(&route->replay_pending, 0, memory_order_relaxed);
+                const uint64_t write = atomic_load_explicit(&route->write_pos, memory_order_relaxed);
+                const uint32_t replayed = source_replay(source, route, write);
+                if (replayed > 0) {
+                    atomic_store_explicit(&route->replayed, replayed, memory_order_relaxed);
+                    // Published together with the block below.
+                    const uint32_t put = route_put(route, write + replayed, scratch, count);
+                    atomic_store_explicit(&route->write_pos, write + replayed + put, memory_order_release);
+                    continue;
+                }
+            }
+            route_write(route, scratch, count);
         }
+
+        if (source->history) {
+            const uint32_t size = source->history_mask + 1;
+            const uint32_t at = (uint32_t)source->position & source->history_mask;
+            uint32_t first = size - at;
+            if (first > count) first = count;
+            memcpy(source->history + (size_t)at * 2, scratch, (size_t)first * 2 * sizeof(float));
+            memcpy(source->history, scratch + (size_t)first * 2, (size_t)(count - first) * 2 * sizeof(float));
+        }
+        source->position += count;
         left += (size_t)count * left_stride;
         right += (size_t)count * right_stride;
         frames -= count;

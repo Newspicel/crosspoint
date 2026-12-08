@@ -12,6 +12,9 @@ struct cp_io {
     _Atomic(cp_sink *) sink;
     _Atomic uint32_t in_left, in_right;
     _Atomic uint32_t out_left, out_right;
+    // Sources fed from one stereo pair of channels each: pair n is channels
+    // 2n and 2n + 1.
+    _Atomic(cp_source *) pair_sources[CP_IO_MAX_PAIRS];
     // Odd while a cycle is running.
     _Atomic uint64_t cycle;
 };
@@ -33,6 +36,11 @@ void cp_io_destroy(cp_io *io) {
 // sequentially consistent for the reason given at `route_slot` in engine.c.
 void cp_io_set_source(cp_io *io, cp_source *source) {
     atomic_store_explicit(&io->source, source, memory_order_seq_cst);
+}
+
+void cp_io_set_pair_source(cp_io *io, uint32_t pair, cp_source *source) {
+    if (pair >= CP_IO_MAX_PAIRS) return;
+    atomic_store_explicit(&io->pair_sources[pair], source, memory_order_seq_cst);
 }
 
 void cp_io_set_sink(cp_io *io, cp_sink *sink) {
@@ -113,6 +121,20 @@ OSStatus cp_io_proc(AudioObjectID device, const AudioTimeStamp *_Nonnull now,
                 right_frames = left_frames;
             }
             cp_source_write(source, left, left_stride, right, right_stride,
+                            left_frames < right_frames ? left_frames : right_frames);
+        }
+    }
+
+    if (input && input->mNumberBuffers > 0) {
+        for (uint32_t pair = 0; pair < CP_IO_MAX_PAIRS; pair++) {
+            cp_source *paired = atomic_load_explicit(&io->pair_sources[pair], memory_order_seq_cst);
+            if (!paired) continue;
+            size_t left_stride = 0, right_stride = 0;
+            uint32_t left_frames = 0, right_frames = 0;
+            const float *left = locate(input, pair * 2, &left_stride, &left_frames);
+            const float *right = locate(input, pair * 2 + 1, &right_stride, &right_frames);
+            if (!left || !right) continue;
+            cp_source_write(paired, left, left_stride, right, right_stride,
                             left_frames < right_frames ? left_frames : right_frames);
         }
     }

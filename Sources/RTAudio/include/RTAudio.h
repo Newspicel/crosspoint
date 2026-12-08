@@ -47,6 +47,13 @@ typedef enum {
 // `target_fill_frames` is the latency the route tries to hold, in frames at
 // the source rate. It has to cover one IO buffer of each side plus slack.
 cp_route *cp_route_create(double source_rate, double sink_rate, uint32_t target_fill_frames);
+// A route that starts with what its source played before it was attached:
+// the current run of sound, if it began less than 'replay_frames' ago (and
+// within the source's history). It plays all of it, later by the time it
+// took to attach, and gives that delay back in the silence that follows.
+// For an output that takes a moment to start, such as Bluetooth headphones.
+cp_route *cp_route_create_replaying(double source_rate, double sink_rate, uint32_t target_fill_frames,
+                                    uint32_t replay_frames);
 void cp_route_destroy(cp_route *route);
 // Linear gain. Applied with a ramp on the next rendered block.
 void cp_route_set_gain(cp_route *route, float gain);
@@ -64,6 +71,9 @@ uint32_t cp_route_lock_losses(const cp_route *route);
 // ---- Source --------------------------------------------------------------
 
 cp_source *cp_source_create(void);
+// A source that keeps its last 'frames' (rounded up to a power of two) for
+// routes that replay (cp_route_create_replaying).
+cp_source *cp_source_create_with_history(uint32_t frames);
 void cp_source_destroy(cp_source *source);
 // Returns 0, or -1 when all CP_MAX_ROUTES slots are taken.
 int cp_source_attach(cp_source *source, cp_route *route);
@@ -107,6 +117,10 @@ void cp_io_destroy(cp_io *io);
 // NULL removes the side. The previous object must outlive cp_io_wait_cycle.
 void cp_io_set_source(cp_io *io, cp_source *source);
 void cp_io_set_sink(cp_io *io, cp_sink *sink);
+// Feeds 'source' from the input channels 2 * pair and 2 * pair + 1, beside
+// the main source. NULL removes it; the same rule applies as above.
+#define CP_IO_MAX_PAIRS 32
+void cp_io_set_pair_source(cp_io *io, uint32_t pair, cp_source *source);
 // Zero-based channel indexes across all streams of the device.
 void cp_io_set_input_channels(cp_io *io, uint32_t left, uint32_t right);
 void cp_io_set_output_channels(cp_io *io, uint32_t left, uint32_t right);

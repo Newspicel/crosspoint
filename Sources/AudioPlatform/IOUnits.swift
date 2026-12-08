@@ -216,7 +216,57 @@ final class ProcessTap: @unchecked Sendable {
     }
 }
 
-/// A source being captured: an app through a tap, or an input device.
+/// The driver's Return, recorded whole: one source for each app slot. All
+/// slots are recorded while it runs, so an app that starts to play is
+/// recorded from its first frame, before Crosspoint even knows which app
+/// it is. Each source keeps its last second or so, which a route made late
+/// starts with: an output that takes a moment to start up, as Bluetooth
+/// headphones do, still plays all of a sound, as it would without Crosspoint.
+final class ReturnCapture: @unchecked Sendable {
+    let unit: IOUnit
+    let sources: [OpaquePointer]
+    let sampleRate: Double
+    let bufferFrames: UInt32
+    /// How far back a new route can start.
+    let replayFrames: UInt32
+
+    init?(returnID: AudioObjectID, slots: Int) {
+        guard let unit = IOUnit(deviceID: returnID) else { return nil }
+        let rate = unit.sampleRate
+        let pairs = min(slots, Int(CP_IO_MAX_PAIRS), returnID.channelCount(scope: kAudioObjectPropertyScopeInput) / 2)
+        guard rate > 0, pairs > 0 else { return nil }
+        // Longer than headphones take to wake, rounded up to a power of two.
+        let history = UInt32(rate * 1.2)
+        var sources: [OpaquePointer] = []
+        for _ in 0..<pairs {
+            guard let source = cp_source_create_with_history(history) else {
+                sources.forEach { cp_source_destroy($0) }
+                return nil
+            }
+            sources.append(source)
+        }
+        for (pair, source) in sources.enumerated() { cp_io_set_pair_source(unit.io, UInt32(pair), source) }
+
+        self.unit = unit
+        self.sources = sources
+        sampleRate = rate
+        bufferFrames = unit.bufferFrames
+        replayFrames = history
+    }
+
+    func start() -> Bool { unit.start() }
+
+    /// `false` when the Return changed its sample rate or buffer size.
+    var isCurrent: Bool { unit.sampleRate == sampleRate && unit.bufferFrames == bufferFrames }
+
+    deinit {
+        unit.stop()
+        sources.forEach { cp_source_destroy($0) }
+    }
+}
+
+/// A source being captured: an app through a tap, an input device, or one
+/// app's slot of the Return.
 final class CaptureUnit: @unchecked Sendable {
     struct Route {
         let route: OpaquePointer
@@ -232,6 +282,11 @@ final class CaptureUnit: @unchecked Sendable {
     /// The device's buffer size the routes were cushioned for.
     private(set) var bufferFrames: UInt32
     var routes: [String: Route] = [:]
+    /// The recording of the Return a slot's capture borrows its source and
+    /// unit from, and keeps running.
+    private let shared: ReturnCapture?
+    /// How far back a new route starts (`cp_route_create_replaying`).
+    private let replayFrames: UInt32
 
     /// Captures an app through its tap.
     init?(id: EndpointID, tap: ProcessTap) {
@@ -248,26 +303,23 @@ final class CaptureUnit: @unchecked Sendable {
         inputUID = nil
         sampleRate = rate
         bufferFrames = unit.bufferFrames
+        shared = nil
+        replayFrames = 0
     }
 
     /// Captures one app's pair of channels on the driver's Return: what it
     /// plays into Crosspoint's output device.
-    init?(id: EndpointID, returnID: AudioObjectID, slot: Int) {
-        guard let unit = IOUnit(deviceID: returnID) else { return nil }
-        let rate = unit.sampleRate
-        guard rate > 0, slot >= 0, (slot + 1) * 2 <= returnID.channelCount(scope: kAudioObjectPropertyScopeInput),
-              let source = cp_source_create()
-        else { return nil }
-        cp_io_set_input_channels(unit.io, UInt32(slot * 2), UInt32(slot * 2 + 1))
-        cp_io_set_source(unit.io, source)
-
+    init?(id: EndpointID, shared: ReturnCapture, slot: Int) {
+        guard slot >= 0, slot < shared.sources.count else { return nil }
         self.id = id
-        self.source = source
-        self.tap = nil
-        self.unit = unit
+        source = shared.sources[slot]
+        tap = nil
+        unit = shared.unit
         inputUID = CrosspointDriver.returnUID
-        sampleRate = rate
-        bufferFrames = unit.bufferFrames
+        sampleRate = shared.sampleRate
+        bufferFrames = shared.bufferFrames
+        self.shared = shared
+        replayFrames = shared.replayFrames
     }
 
     /// Captures an input device.
@@ -288,6 +340,8 @@ final class CaptureUnit: @unchecked Sendable {
         self.inputUID = inputUID
         sampleRate = rate
         bufferFrames = unit.bufferFrames
+        shared = nil
+        replayFrames = 0
     }
 
     func start() -> Bool { unit.start() }
@@ -325,7 +379,7 @@ final class CaptureUnit: @unchecked Sendable {
         // Cushion: one buffer of each side plus 5 ms for scheduling jitter.
         let ratio = sampleRate / sink.sampleRate
         let target = Double(bufferFrames) + Double(sink.bufferFrames) * ratio + sampleRate * 0.005
-        guard let route = cp_route_create(sampleRate, sink.sampleRate, UInt32(target)) else { return }
+        guard let route = cp_route_create_replaying(sampleRate, sink.sampleRate, UInt32(target), replayFrames) else { return }
         cp_route_set_gain(route, gain)
         guard cp_sink_attach(sink.sink, route) == 0 else {
             cp_route_destroy(route)
@@ -391,7 +445,12 @@ final class CaptureUnit: @unchecked Sendable {
 
     deinit {
         disconnectAll()
-        unit.stop()
-        cp_source_destroy(source)
+        if shared != nil {
+            // The slot's source stays with the Return's recording.
+            cp_source_set_channel_mode(source, CP_CHANNELS_STEREO)
+        } else {
+            unit.stop()
+            cp_source_destroy(source)
+        }
     }
 }

@@ -108,11 +108,17 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// pause in speech or between tracks does not stop and start them.
     private let audibleHold: DispatchTimeInterval = .seconds(8)
     private var soundWatchScheduled = false
-    /// Slots whose capture waits for its outputs to start, since when.
-    private var sinkWaits: [Int: DispatchTime] = [:]
-    private var sinkWaitScheduled = false
-    /// Outputs started for a capture that is about to start.
-    private var pendingSinks: Set<String> = []
+    private var microphoneCheckScheduled = false
+    private var microphoneRequested = false
+    private var microphoneWaitLogged = false
+    /// IO cycles each running unit had at the last look, for `checkForStalls`.
+    private var ioCycles: [ObjectIdentifier: UInt64] = [:]
+    private var stallTimer: DispatchSourceTimer?
+    /// A latency held back until nothing plays on the output device.
+    private var waitingLatency: Int?
+    /// The recording of the Return that every slot capture borrows from.
+    /// Runs while any slot is captured.
+    private var returnCapture: ReturnCapture?
     private var busListeners: [PropertyListener] = []
     /// Apps seen playing straight to a device instead: only they need taps.
     private var directApps: Set<EndpointID> = []
@@ -165,6 +171,12 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             }
             timer.resume()
             activityTimer = timer
+
+            let stalls = DispatchSource.makeTimerSource(queue: queue)
+            stalls.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(500))
+            stalls.setEventHandler { [weak self] in self?.checkForStalls() }
+            stalls.resume()
+            stallTimer = stalls
         }
     }
 
@@ -275,7 +287,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             stopped = true
             restoreSystemOutput()
             if markedActive { UserDefaults.standard.set(false, forKey: Self.busActiveKey) }
-            slotCaptures.removeAll()
+            dropBusCaptures()
             busListeners.removeAll()
             bus = nil
             busOutput = nil
@@ -283,6 +295,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             meterTimer = nil
             activityTimer?.cancel()
             activityTimer = nil
+            stallTimer?.cancel()
+            stallTimer = nil
             captures.removeAll()
             idleTaps.removeAll()
             wakeTimer?.cancel()
@@ -337,6 +351,19 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             if !idleTaps.isEmpty { lines.append("not capturing \(idleTaps.count) app(s) right now:") }
             for (id, tap) in idleTaps.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
                 lines.append("  \(id.rawValue): not captured, " + (tap.mute == .muted ? "muted (no pins)" : "quiet"))
+            }
+            if busOutput != nil {
+                lines.append("output latency: " + (sentLatency.map { "\($0) frames" } ?? "as the driver had it")
+                    + (waitingLatency.map { ", \($0) frames once nothing plays" } ?? ""))
+            }
+            lines.append("microphone permission: \(MicrophonePermission.status)")
+            let listening = slots.sorted { $0.value < $1.value }.map { "\($0.key.rawValue) on slot \($0.value)" }
+            lines.append("apps recording Crosspoint Mic: " + (listening.isEmpty ? "none" : listening.joined(separator: ", ")))
+            for source in plan.sources where source.kind == .input {
+                lines.append("  input \(source.id.rawValue) from \(source.captureDeviceUID ?? "-"): "
+                    + (captures[source.id] != nil ? "recorded" : source.managed ? "not recorded yet" : "not recorded") + ", "
+                    + (source.routes.isEmpty ? "no routes"
+                        : source.routes.map { $0.listener?.rawValue ?? $0.deviceUID }.joined(separator: ", ")))
             }
             lines.append("playing into \(sinks.count) output(s), holding \(locks.count) switched-off device(s)")
             lines.append("apps in the matrix: " + (currentApps.isEmpty ? "none"
@@ -551,6 +578,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         if let output = busOutput { busSlots = CrosspointDriver.appSlots(of: output) }
 
         var wanted: [EndpointID: SourcePlan] = [:]
+        var microphoneWanted = false
         // Managed apps with a tap but no capture running on it.
         var idle: [EndpointID: (app: AudioApp, source: SourcePlan)] = [:]
         let now = DispatchTime.now()
@@ -580,9 +608,15 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                     idle[source.id] = (app, source)
                 }
             case .input:
-                if source.managed, MicrophonePermission.status == .authorized { wanted[source.id] = source }
+                guard source.managed else { continue }
+                if MicrophonePermission.status == .authorized {
+                    wanted[source.id] = source
+                } else {
+                    microphoneWanted = true
+                }
             }
         }
+        if microphoneWanted { waitForMicrophonePermission() }
         lastPlaying = lastPlaying.filter { appsByID[$0.key] != nil }
 
         for (id, capture) in captures where wanted[id] == nil {
@@ -609,7 +643,6 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         // Stop devices nothing plays into any more.
         var used = Set(captures.values.flatMap { $0.routes.keys })
         used.formUnion(slotCaptures.values.flatMap { $0.routes.keys })
-        used.formUnion(pendingSinks)
         for key in sinks.keys where !used.contains(key) { removeSink(key) }
 
         watchSampleRates()
@@ -623,6 +656,76 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultInputDevice, uid: uid)
         }
         updateLocks()
+    }
+
+    /// A microphone has somewhere to go, but macOS did not say it may be
+    /// recorded. It can say "not yet" for a while, as right after an update
+    /// replaced the app, and nothing else would look again: Crosspoint Mic
+    /// would stay silent until the next launch. So this looks again every
+    /// few seconds, and asks once when macOS never asked. A refusal is left
+    /// alone; the panel offers to change it.
+    private func waitForMicrophonePermission() {
+        let status = MicrophonePermission.status
+        guard status != .denied, !microphoneCheckScheduled else { return }
+        if !microphoneWaitLogged {
+            microphoneWaitLogged = true
+            log.notice("A microphone is routed but not allowed yet (\(String(describing: status), privacy: .public)); looking again")
+        }
+        if status == .notDetermined, !microphoneRequested {
+            microphoneRequested = true
+            MicrophonePermission.request { [weak self] _ in
+                guard let self else { return }
+                queue.async { self.reconcile() }
+            }
+        }
+        microphoneCheckScheduled = true
+        queue.asyncAfter(deadline: .now() + 3) { [self] in
+            microphoneCheckScheduled = false
+            if MicrophonePermission.status == .authorized {
+                reconcile()
+            } else {
+                waitForMicrophonePermission()
+            }
+        }
+    }
+
+    /// Rebuilds a device's IOProc that stopped being called while it should
+    /// run. Core Audio pauses everything on a device to reconfigure it, as it
+    /// does when an app turns on voice processing or a microphone mode, and
+    /// a restart that fails then ("StartAndWaitForState returned error 35"
+    /// in the log) is not reported anywhere: the sound just stops. For the
+    /// microphone or the feed device that means silence for every app
+    /// listening to Crosspoint Mic, for as long as Crosspoint runs.
+    private func checkForStalls() {
+        guard started, !stopped else { return }
+        var seen: [ObjectIdentifier: UInt64] = [:]
+        func stalled(_ unit: IOUnit) -> Bool {
+            let id = ObjectIdentifier(unit)
+            let cycles = cp_io_cycles(unit.io)
+            defer { seen[id] = cycles }
+            // One that never ran is not stalled: it is still starting, or its
+            // device cannot run, which the rest of the engine deals with.
+            guard cycles > 0, let before = ioCycles[id] else { return false }
+            return cycles == before
+        }
+        var rebuilt = false
+        for (key, sink) in sinks where stalled(sink.unit) {
+            log.error("Output \(key, privacy: .public) stopped running; starting it again")
+            removeSink(key)
+            rebuilt = true
+        }
+        for (id, capture) in captures where stalled(capture.unit) {
+            log.error("Capture of \(id.rawValue, privacy: .public) stopped running; starting it again")
+            captures[id] = nil
+            rebuilt = true
+        }
+        if let shared = returnCapture, stalled(shared.unit) {
+            log.error("The output device's recording stopped running; starting it again")
+            dropBusCaptures()
+            rebuilt = true
+        }
+        ioCycles = seen
+        if rebuilt { reconcile() }
     }
 
     /// Sends a capture where its routes say, and nowhere else.
@@ -844,22 +947,23 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     private func updateBus(_ devices: DeviceSnapshot) {
         if let returnID = devices.returnID {
             if bus?.returnID != returnID {
-                slotCaptures.removeAll()
+                dropBusCaptures()
                 bus = nil
                 bus = OutputBus(returnID: returnID)
             }
         } else if bus != nil {
-            slotCaptures.removeAll()
+            dropBusCaptures()
             bus = nil
         }
         let output = bus?.outputID
         guard output != busOutput else { return }
         busOutput = output
-        slotCaptures.removeAll()
+        dropBusCaptures()
         busSlots = []
         mirrored = nil
         mainGain = 1
         sentLatency = nil
+        waitingLatency = nil
         busListeners = []
         guard let output else { return }
         // A process that starts playing is announced at once: it gets its
@@ -999,7 +1103,21 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         if rate > 0 { frames *= busRate / rate }
         frames += 2 * Double(bus.returnID.read(kAudioDevicePropertyBufferFrameSize, default: UInt32(512))) + busRate * 0.005
         let latency = Int(frames.rounded())
-        guard latency != sentLatency else { return }
+        guard latency != sentLatency else {
+            waitingLatency = nil
+            return
+        }
+        // The driver takes a new latency as a configuration change, for which
+        // Core Audio stops and restarts every app playing on the device, and
+        // not every app comes back from that (TeamSpeak loses its sound now
+        // and then). Headphones change their buffer size when a call starts,
+        // so this waits until nothing plays: the output stopping refreshes,
+        // which comes back here.
+        if output.read(kAudioDevicePropertyDeviceIsRunningSomewhere, default: UInt32(0)) != 0 {
+            waitingLatency = latency
+            return
+        }
+        waitingLatency = nil
         if CrosspointDriver.setLatency(latency, of: output) { sentLatency = latency }
     }
 
@@ -1040,9 +1158,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// one that is not even listed yet, plays on the main output, as it would
     /// without Crosspoint. Returns when a quiet slot's grace runs out.
     private func reconcileBus(now: DispatchTime) -> DispatchTime? {
-        pendingSinks.removeAll()
         guard let bus, let output = busOutput else {
-            slotCaptures.removeAll()
+            dropBusCaptures()
             return nil
         }
         let running = output.read(kAudioDevicePropertyDeviceIsRunningSomewhere, default: UInt32(0)) != 0
@@ -1061,10 +1178,17 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
         for slot in slotCaptures.keys where !wanted.contains(slot) { slotCaptures[slot] = nil }
         slotLastPlaying = slotLastPlaying.filter { wanted.contains($0.key) }
-        sinkWaits = sinkWaits.filter { wanted.contains($0.key) }
+        if let shared = returnCapture, !shared.isCurrent { dropBusCaptures() }
+        if wanted.isEmpty {
+            // Nothing plays into the output device: the Return stops, and
+            // Core Audio can idle.
+            returnCapture = nil
+        } else if returnCapture == nil {
+            let shared = ReturnCapture(returnID: bus.returnID, slots: bus.slotCount)
+            returnCapture = shared?.start() == true ? shared : nil
+        }
 
         let sources = Dictionary(plan.sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var waiting = false
         for slot in wanted.sorted() where slot < bus.slotCount {
             let pid = slot == 0 ? nil : busSlots.first(where: { $0.slot == slot })?.pid
             let id = pid.flatMap { processes.appID(forPID: $0) } ?? Self.sharedSlotID
@@ -1078,21 +1202,11 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 slotCaptures[slot] = nil    // the slot went to another app
             }
             if slotCaptures[slot] == nil {
-                // Start the outputs first. The driver keeps what the app plays
-                // until the Return starts, a route only a moment of it.
-                let outputs = routes.compactMap { ensureSink(key: $0.listener?.rawValue ?? $0.deviceUID, route: $0) }
-                pendingSinks.formUnion(outputs.map(\.key))
-                let since = sinkWaits[slot] ?? now
-                if outputs.contains(where: { $0.cycles == 0 }), now < since + .milliseconds(400) {
-                    sinkWaits[slot] = since
-                    waiting = true
-                    continue
-                }
-                sinkWaits[slot] = nil
-                guard let capture = CaptureUnit(id: id, returnID: bus.returnID, slot: slot) else { continue }
-                // Routes first, so the first cycle already has somewhere to go.
+                // The slot has been recorded all along. Connecting starts its
+                // outputs, which can take a moment; each route then starts
+                // with the sound they missed.
+                guard let shared = returnCapture, let capture = CaptureUnit(id: id, shared: shared, slot: slot) else { continue }
                 connect(capture, to: routes, channelMode: source?.channelMode ?? .stereo)
-                guard capture.start() else { continue }
                 slotCaptures[slot] = capture
             }
             guard let capture = slotCaptures[slot] else { continue }
@@ -1114,20 +1228,18 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         slotHeard = slotHeard.filter { slotCaptures[$0.key] != nil }
         slotLastHeard = slotLastHeard.filter { slotCaptures[$0.key] != nil }
         if slotCaptures.values.contains(where: \.routes.isEmpty) { watchForSound() }
-        if waiting, !sinkWaitScheduled {
-            sinkWaitScheduled = true
-            queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in
-                sinkWaitScheduled = false
-                reconcile()
-            }
-        }
         return graceEnds
     }
 
+    private func dropBusCaptures() {
+        slotCaptures.removeAll()
+        returnCapture = nil
+    }
+
     /// Looks often at the slots whose outputs were stopped for silence, so
-    /// they start again as soon as there is sound. What came before the
-    /// output is up is not kept: the first moment of a sound after a long
-    /// silence can be lost.
+    /// they start again as soon as there is sound. Nothing of the sound is
+    /// lost meanwhile: the new routes start with what the slot played
+    /// before they were made.
     private func watchForSound() {
         guard !soundWatchScheduled else { return }
         soundWatchScheduled = true
