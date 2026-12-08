@@ -295,4 +295,20 @@ private final class Rig {
         cp_io_wait_cycle(io)
         cp_io_destroy(io)
     }
+
+    @Test func heardCountsSoundButNotSilence() {
+        let source = cp_source_create()!
+        defer { cp_source_destroy(source) }
+        write(source, [Float](repeating: 0, count: 1024 * 2))
+        // Dither some apps add to silence is silence too.
+        write(source, [Float](repeating: 0.00001, count: 1024 * 2))
+        #expect(cp_source_heard(source) == 0)
+        write(source, sine(frequency: 440, rate: 48_000, start: 0, frames: 256, amplitude: 0.01))
+        let heard = cp_source_heard(source)
+        #expect(heard > 0)
+        // Reading does not reset it; only new sound moves it on.
+        #expect(cp_source_heard(source) == heard)
+        write(source, [Float](repeating: 0, count: 1024 * 2))
+        #expect(cp_source_heard(source) == heard)
+    }
 }

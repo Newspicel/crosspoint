@@ -97,6 +97,17 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// What each playing slot of the Return is recorded with.
     private var slotCaptures: [Int: CaptureUnit] = [:]
     private var slotLastPlaying: [Int: DispatchTime] = [:]
+    /// What each slot's capture last said it heard (`CaptureUnit.heard`),
+    /// and when that last changed. A slot that only carries silence lets its
+    /// outputs stop: an output that runs makes macOS count the Mac as
+    /// playing, which keeps AirPods from switching to the iPhone, pulls them
+    /// back from it, and has macOS hide them as soon as they hear nothing.
+    private var slotHeard: [Int: UInt64] = [:]
+    private var slotLastHeard: [Int: DispatchTime] = [:]
+    /// How long a slot's outputs keep running after its last sound, so a
+    /// pause in speech or between tracks does not stop and start them.
+    private let audibleHold: DispatchTimeInterval = .seconds(8)
+    private var soundWatchScheduled = false
     /// Slots whose capture waits for its outputs to start, since when.
     private var sinkWaits: [Int: DispatchTime] = [:]
     private var sinkWaitScheduled = false
@@ -215,6 +226,30 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// Re-reads devices and apps. Call after a permission was granted.
     public func refresh() {
         queue.async { [self] in refreshEnvironment() }
+    }
+
+    /// Lets the real device behind Crosspoint's output hold the system
+    /// output for a moment; the next refresh gives it back. See
+    /// `showRealOutput`. Call before asking headphones to come over.
+    public func showRealOutputBriefly() {
+        queue.async { [self] in
+            guard !stopped, busOutput != nil, let main = mainOutputUID else { return }
+            showRealOutput(main)
+        }
+    }
+
+    /// macOS moves AirPods between the Mac and the iPhone by itself, and
+    /// keeps track of where the Mac's system output is while doing so. On
+    /// a virtual device (Crosspoint's) it takes the AirPods for gone for
+    /// good: once they left, they stay hidden until picked in Control
+    /// Center. Seen on a real device for a moment, it brings them back as
+    /// soon as the Mac plays again, as it does without Crosspoint. Changing
+    /// the default output refreshes, which hands it back to Crosspoint's.
+    private func showRealOutput(_ uid: String) {
+        guard DeviceCatalog.defaultDevice(kAudioHardwarePropertyDefaultOutputDevice) == CrosspointDriver.outputUID,
+              AudioObjectID.device(forUID: uid) != nil
+        else { return }
+        DeviceCatalog.setDefault(kAudioHardwarePropertyDefaultOutputDevice, uid: uid)
     }
 
     /// Makes a connected device the output macOS plays on. With
@@ -866,9 +901,15 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         }
         if mainOutputUID.map({ !outputs.contains($0) }) ?? true {
             // Gone: the one used before it, else the Mac's own speakers.
+            let lost = mainOutputUID != nil
             let fallback = mainOutputHistory.first(where: outputs.contains)
                 ?? devices.outputs.first(where: { $0.kind == .builtIn })?.uid ?? outputs.first
-            if let fallback { setMainOutput(fallback) }
+            if let fallback {
+                setMainOutput(fallback)
+                // Where macOS itself would have gone; AirPods that left
+                // for the iPhone come back from there.
+                if lost { showRealOutput(fallback) }
+            }
         }
         guard let main = mainOutputUID else { return }
         if devices.defaultOutputUID != CrosspointDriver.outputUID {
@@ -1054,10 +1095,25 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
                 guard capture.start() else { continue }
                 slotCaptures[slot] = capture
             }
-            if let capture = slotCaptures[slot] {
+            guard let capture = slotCaptures[slot] else { continue }
+            let heard = capture.heard
+            if slotHeard[slot] != heard || slotLastHeard[slot] == nil {
+                // Also a capture that just started: its app began to play.
+                slotHeard[slot] = heard
+                slotLastHeard[slot] = now
+            }
+            if let last = slotLastHeard[slot], now < last + audibleHold {
                 connect(capture, to: routes, channelMode: source?.channelMode ?? .stereo)
+                graceEnds = min(graceEnds ?? .distantFuture, last + audibleHold)
+            } else if !capture.routes.isEmpty {
+                // Only silence for a while: its outputs stop below, unless
+                // something else plays on them.
+                capture.disconnectAll()
             }
         }
+        slotHeard = slotHeard.filter { slotCaptures[$0.key] != nil }
+        slotLastHeard = slotLastHeard.filter { slotCaptures[$0.key] != nil }
+        if slotCaptures.values.contains(where: \.routes.isEmpty) { watchForSound() }
         if waiting, !sinkWaitScheduled {
             sinkWaitScheduled = true
             queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [self] in
@@ -1066,6 +1122,26 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
             }
         }
         return graceEnds
+    }
+
+    /// Looks often at the slots whose outputs were stopped for silence, so
+    /// they start again as soon as there is sound. What came before the
+    /// output is up is not kept: the first moment of a sound after a long
+    /// silence can be lost.
+    private func watchForSound() {
+        guard !soundWatchScheduled else { return }
+        soundWatchScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [self] in
+            soundWatchScheduled = false
+            guard !stopped else { return }
+            let silenced = slotCaptures.filter { $0.value.routes.isEmpty }
+            guard !silenced.isEmpty else { return }
+            if silenced.contains(where: { $0.value.heard != slotHeard[$0.key] }) {
+                reconcile()
+            } else {
+                watchForSound()
+            }
+        }
     }
 
     // MARK: Meters

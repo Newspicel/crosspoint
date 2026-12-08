@@ -386,6 +386,9 @@ final class CaptureUnit: @unchecked Sendable {
 
     var peak: Float { cp_source_take_peak(source) }
 
+    /// Changes whenever the capture carried sound since it was last read.
+    var heard: UInt64 { cp_source_heard(source) }
+
     deinit {
         disconnectAll()
         unit.stop()

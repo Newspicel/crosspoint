@@ -104,6 +104,45 @@ public enum Headphones {
         return device.write(ownerSelector, value: UInt32(1)) == noErr
     }
 
+    /// Plays silence on the headphones for a moment, from this process.
+    /// Taking them over (`takeAudio`) is not always enough: macOS can keep
+    /// them hidden, as after they left for the iPhone while the Mac played
+    /// nothing. An app that starts playing on them has macOS ask the iPhone
+    /// for them, the way it does when any app on the Mac starts playing,
+    /// and shows them again once they came. Stops early once they are
+    /// listed. Needs no permission.
+    public static func requestRoute(deviceUID uid: String, seconds: Double = 2) async {
+        guard let device = AudioObjectID.device(forUID: uid) else { return }
+        var procID: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, _, _, output, _ in
+            for buffer in UnsafeMutableAudioBufferListPointer(output) {
+                if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+            }
+        }
+        guard status == noErr, let procID else { return }
+        defer { AudioDeviceDestroyIOProcID(device, procID) }
+        guard AudioDeviceStart(device, procID) == noErr else { return }
+        defer { AudioDeviceStop(device, procID) }
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end, !isListed(device) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Whether the device is among the ones Core Audio lists, so not hidden.
+    static func isListed(_ device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr
+        else { return false }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices) == noErr
+        else { return false }
+        return devices.contains(device)
+    }
+
     /// Whether Core Audio has the device, listed or hidden.
     static func isPublished(deviceUID uid: String) -> Bool {
         AudioObjectID.device(forUID: uid) != nil

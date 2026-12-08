@@ -24,7 +24,10 @@ public enum BluetoothConnect {
     /// which carries its address.
     @MainActor
     public static func connect(deviceUID uid: String) async -> Outcome {
-        if Headphones.takeAudio(forDeviceUID: uid) { return .connected }
+        if Headphones.takeAudio(forDeviceUID: uid) {
+            await Headphones.requestRoute(deviceUID: uid)
+            return .connected
+        }
         guard let address = Headphones.address(fromDeviceUID: uid) else { return .failed }
         if CBCentralManager.authorization == .denied || CBCentralManager.authorization == .restricted {
             return .notAllowed
@@ -53,7 +56,9 @@ public enum BluetoothConnect {
             try? await Task.sleep(for: .milliseconds(150))
             waited += 1
         }
-        Headphones.takeAudio(forDeviceUID: uid)
+        if Headphones.takeAudio(forDeviceUID: uid) {
+            await Headphones.requestRoute(deviceUID: uid)
+        }
     }
 }
 

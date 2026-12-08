@@ -71,6 +71,9 @@ void cp_source_detach(cp_source *source, cp_route *route);
 void cp_source_set_channel_mode(cp_source *source, cp_channel_mode mode);
 // Highest absolute sample seen since the last call.
 float cp_source_take_peak(cp_source *source);
+// Counts the blocks that were not silence. Changes whenever the source has
+// carried sound since it was last read; it is not reset by reading.
+uint64_t cp_source_heard(cp_source *source);
 
 // Audio thread. `left`/`right` point at the first sample of each channel and
 // advance by their stride (1 for planar, channel count for interleaved).

@@ -530,10 +530,15 @@ static inline void raise_peak(_Atomic float *peak, float value) {
 // Source
 // ---------------------------------------------------------------------------
 
+// Quieter than this is silence: about -80 dBFS, below any sound worth
+// playing and above the dither some apps add to it.
+#define CP_AUDIBLE 1.0e-4f
+
 struct cp_source {
     route_slot routes[CP_MAX_ROUTES];
     _Atomic int channel_mode;
     _Atomic float peak;
+    _Atomic uint64_t heard;
     float scratch[CP_BLOCK * 2];
 };
 
@@ -561,6 +566,10 @@ float cp_source_take_peak(cp_source *source) {
     return atomic_exchange_explicit(&source->peak, 0.0f, memory_order_relaxed);
 }
 
+uint64_t cp_source_heard(cp_source *source) {
+    return atomic_load_explicit(&source->heard, memory_order_relaxed);
+}
+
 void cp_source_write(cp_source *source, const float *left, size_t left_stride,
                      const float *right, size_t right_stride, uint32_t frames) {
     if (!source || !left || !right) return;
@@ -585,6 +594,7 @@ void cp_source_write(cp_source *source, const float *left, size_t left_stride,
             if (magnitude > peak) peak = magnitude;
         }
         raise_peak(&source->peak, peak);
+        if (peak > CP_AUDIBLE) atomic_fetch_add_explicit(&source->heard, 1, memory_order_relaxed);
 
         for (int slot = 0; slot < CP_MAX_ROUTES; slot++) {
             cp_route *route = atomic_load_explicit(&source->routes[slot], memory_order_seq_cst);

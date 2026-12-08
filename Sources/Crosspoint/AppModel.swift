@@ -398,7 +398,11 @@ final class AppModel {
         let deadline = Date().addingTimeInterval(40)
         awaitedOutput = (device.uid, device.name, deadline)
         say("Connecting to \(device.name)…", for: 40)
+        // macOS brings headphones over only after it saw the system output
+        // on a real device; see `AudioEngine.showRealOutputBriefly`.
+        engine?.showRealOutputBriefly()
         Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
             let outcome = await BluetoothConnect.connect(deviceUID: device.uid)
             guard let self else { return }
             switch outcome {
