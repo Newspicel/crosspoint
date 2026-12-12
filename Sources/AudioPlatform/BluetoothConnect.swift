@@ -94,8 +94,15 @@ private final class Attempt: NSObject {
         finish(status == kIOReturnSuccess)
     }
 
+    /// A request that did not get the headphones is withdrawn: left open,
+    /// macOS keeps retrying it every second or two for as long as this app
+    /// runs, and the headphones are asked over and over.
     private func finish(_ succeeded: Bool) {
-        continuation?.resume(returning: succeeded)
-        continuation = nil
+        guard let continuation else { return }
+        self.continuation = nil
+        if !succeeded, !device.isConnected() {
+            device.closeConnection()
+        }
+        continuation.resume(returning: succeeded)
     }
 }
