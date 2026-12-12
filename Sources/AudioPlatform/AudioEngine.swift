@@ -128,6 +128,8 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
     /// Crosspoint's own gain on the main output, for one without a volume.
     private var mainGain: Float = 1
     private var sentLatency: Int?
+    /// The real output `sentLatency` was worked out for.
+    private var sentLatencyOutputUID: String?
     /// The capture of the slot shared by everything the driver could not
     /// tell apart.
     private static let sharedSlotID = EndpointID(rawValue: "bus:shared")
@@ -963,6 +965,7 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         mirrored = nil
         mainGain = 1
         sentLatency = nil
+        sentLatencyOutputUID = nil
         waitingLatency = nil
         busListeners = []
         guard let output else { return }
@@ -1030,7 +1033,6 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         if mainOutputUID != uid {
             mainOutputUID = uid
             mirrored = nil
-            sentLatency = nil
         }
         guard mainOutputHistory.first != uid else { return }
         mainOutputHistory = [uid] + mainOutputHistory.filter { $0 != uid }.prefix(9)
@@ -1103,22 +1105,31 @@ public final class AudioEngine: RoutingBackend, @unchecked Sendable {
         if rate > 0 { frames *= busRate / rate }
         frames += 2 * Double(bus.returnID.read(kAudioDevicePropertyBufferFrameSize, default: UInt32(512))) + busRate * 0.005
         let latency = Int(frames.rounded())
-        guard latency != sentLatency else {
-            waitingLatency = nil
-            return
-        }
         // The driver takes a new latency as a configuration change, for which
         // Core Audio stops and restarts every app playing on the device, and
         // not every app comes back from that (TeamSpeak loses its sound now
         // and then). Headphones change their buffer size when a call starts,
-        // so this waits until nothing plays: the output stopping refreshes,
-        // which comes back here.
-        if output.read(kAudioDevicePropertyDeviceIsRunningSomewhere, default: UInt32(0)) != 0 {
+        // so a change on the same device waits until nothing plays: the
+        // output stopping refreshes, which comes back here. Sound moved to
+        // another device takes its latency on at once, or a video stays out
+        // of step for as long as it plays.
+        let reported = sentLatency
+            ?? Int(output.read(kAudioDevicePropertyLatency, scope: kAudioObjectPropertyScopeOutput, default: UInt32(0)))
+        let playing = output.read(kAudioDevicePropertyDeviceIsRunningSomewhere, default: UInt32(0)) != 0
+        switch OutputLatency.decide(latency: latency, reported: reported, reportedFor: sentLatencyOutputUID,
+                                    output: uid, playing: playing, sampleRate: busRate) {
+        case .keep:
+            waitingLatency = nil
+            sentLatencyOutputUID = uid
+        case .waitUntilQuiet:
             waitingLatency = latency
-            return
+        case .apply:
+            waitingLatency = nil
+            if CrosspointDriver.setLatency(latency, of: output) {
+                sentLatency = latency
+                sentLatencyOutputUID = uid
+            }
         }
-        waitingLatency = nil
-        if CrosspointDriver.setLatency(latency, of: output) { sentLatency = latency }
     }
 
     /// Notes which apps play straight to a device instead of into
