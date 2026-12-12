@@ -188,6 +188,13 @@ static inline void filter_apply(const float *frames, const float *a, const float
 #define CP_MAX_DRIFT 0.0015
 // Quieter than this is silence that a replaying route may skip: -100 dBFS.
 #define CP_SILENT 1.0e-5f
+// A replayed start whose delay no silence has given back after this long,
+// in seconds, belongs to a sound that goes on, as a video's does: the route
+// then crossfades to where it would be without the delay, over
+// CP_CATCH_UP_FADE seconds, so the sound keeps up with the picture. A
+// notification is over sooner and keeps all of its sound.
+#define CP_REPLAY_GRACE 1.0
+#define CP_CATCH_UP_FADE 0.02
 // A resampling route moves its position this much per frame towards the
 // next whole sample when it wants to copy again.
 #define CP_GLIDE 2e-5
@@ -228,8 +235,18 @@ struct cp_route {
     double frames_locked;
     double frames_resampling;
     // Frames the route plays behind its cushion because it replayed the
-    // start of a sound. Given back in silence.
+    // start of a sound. Given back in silence, or by a crossfade once the
+    // sound has gone on for CP_REPLAY_GRACE.
     int64_t extra;
+    double extra_played;   // sink frames played since the route started with extra
+    // The crossfade from the delayed position to the one ahead of it: its
+    // length, the frames of it still to play, and how far ahead it jumped.
+    // While it runs the reader still needs the frames behind the jump, so
+    // read_pos stays that far back.
+    uint32_t fade_frames;
+    uint32_t fade_left;
+    uint32_t fade_jump;
+    float fade_out[CP_BLOCK * 2]; // the side that fades out
     float window[CP_FILTER_MAX_HALF * 4]; // a filter's worth of frames, for where the ring wraps
 };
 
@@ -264,6 +281,8 @@ cp_route *cp_route_create_replaying(double source_rate, double sink_rate, uint32
     route->capacity = next_power_of_two(route->target * 4 + 4 * CP_BLOCK + replay_frames);
     route->replay_room = replay_frames;
     atomic_init(&route->replay_pending, replay_frames > 0);
+    route->fade_frames = (uint32_t)(sink_rate * CP_CATCH_UP_FADE);
+    if (route->fade_frames < 1) route->fade_frames = 1;
     route->mask = route->capacity - 1;
     route->data = calloc((size_t)route->capacity * 2, sizeof(float));
     if (!route->data) {
@@ -341,11 +360,95 @@ static double relock_wait_frames(const cp_route *route) {
     return route->sink_rate * 10.0 * (double)(1u << doublings);
 }
 
+// Where the reader is, for route_produce.
+typedef struct {
+    uint64_t read;
+    int64_t available;
+    double frac;
+    int locked;
+    int relocking;
+} route_cursor;
+
+// Produces up to 'frames' frames into 'out' from 'cursor', copying or
+// resampling at 'step', and moves the cursor on. Returns how many it made:
+// fewer when the ring runs dry.
+static uint32_t route_produce(cp_route *route, route_cursor *cursor, double step, double reach,
+                              float *out, uint32_t frames) {
+    const cp_filter *filter = route->filter;
+    const int64_t taps = filter->taps;
+    const uint32_t centre = filter->half - 1;
+    uint64_t read = cursor->read;
+    int64_t available = cursor->available;
+    int relocking = cursor->relocking;
+    const float *data = route->data;
+    const uint32_t mask = route->mask;
+    const uint32_t capacity = route->capacity;
+    double frac = cursor->frac;
+    uint32_t produced = 0;
+
+    while (produced < frames) {
+        if (available < taps) break;
+
+        if (cursor->locked) {
+            // Every frame as it is: the one in the middle of the filter.
+            int64_t count = available - taps + 1;
+            if (count > (int64_t)(frames - produced)) count = frames - produced;
+            for (int64_t i = 0; i < count; i++) {
+                const uint32_t index = (uint32_t)(read + centre + (uint64_t)i) & mask;
+                out[(produced + i) * 2] = data[(size_t)index * 2];
+                out[(produced + i) * 2 + 1] = data[(size_t)index * 2 + 1];
+            }
+            read += (uint64_t)count;
+            available -= count;
+            produced += (uint32_t)count;
+            continue;
+        }
+
+        const uint32_t start = (uint32_t)read & mask;
+        const float *window = data + (size_t)start * 2;
+        if (start + (uint32_t)taps > capacity) {
+            // The filter's stretch of the ring wraps around its end.
+            const uint32_t first = capacity - start;
+            memcpy(route->window, window, (size_t)first * 2 * sizeof(float));
+            memcpy(route->window + (size_t)first * 2, data, (size_t)((uint32_t)taps - first) * 2 * sizeof(float));
+            window = route->window;
+        }
+        const double position = frac * filter->phases;
+        uint32_t row = (uint32_t)position;
+        if (row >= filter->phases) row = filter->phases - 1;
+        const float *coefficients = filter->rows + (size_t)row * filter->taps;
+        filter_apply(window, coefficients, coefficients + filter->taps, (float)(position - row),
+                     filter->taps, out + (size_t)produced * 2);
+        produced++;
+
+        frac += step;
+        uint32_t advance = (uint32_t)frac;
+        frac -= advance;
+        if (relocking && (frac < reach || frac > 1.0 - reach)) {
+            // On a whole sample, near enough: copy from here.
+            if (frac > 0.5) advance++;
+            frac = 0;
+            cursor->locked = 1;
+            relocking = 0;
+        }
+        read += advance;
+        available -= advance;
+    }
+
+    cursor->read = read;
+    cursor->available = available;
+    cursor->frac = frac;
+    cursor->relocking = relocking;
+    return produced;
+}
+
 // Reader side. Fills `out` with `frames` interleaved stereo frames at the
 // sink rate; silence when there is nothing to play.
 static void route_read(cp_route *route, float *out, uint32_t frames) {
     uint64_t write = atomic_load_explicit(&route->write_pos, memory_order_acquire);
-    uint64_t read = atomic_load_explicit(&route->read_pos, memory_order_relaxed);
+    // During a crossfade read_pos is held back by the jump (see fade_jump).
+    uint64_t read = atomic_load_explicit(&route->read_pos, memory_order_relaxed)
+                  + (route->fade_left > 0 ? route->fade_jump : 0);
     int64_t available = (int64_t)(write - read);
     const int64_t target = route->target;
     const cp_filter *filter = route->filter;
@@ -362,6 +465,8 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         // the oldest frame, and gives the delay back in silence.
         const uint32_t replayed = atomic_exchange_explicit(&route->replayed, 0, memory_order_acquire);
         route->extra = 0;
+        route->extra_played = 0;
+        route->fade_left = 0;
         if (replayed > 0 && available > target) {
             route->extra = available - target;
         } else {
@@ -380,6 +485,7 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         read = write - (uint64_t)target;
         available = target;
         route->extra = 0;
+        route->fade_left = 0;
         route->average_fill = (double)target;
         route->low_water = (double)target;
         route->frac = 0;
@@ -406,6 +512,26 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
         route->average_fill -= (double)skip;
         route->low_water -= (double)skip;
     }
+    // A sound that has gone on too long for its delay to wait for silence:
+    // jump ahead to the cushion, and crossfade there (below), so that what
+    // plays is as late as a route that never replayed anything.
+    if (route->extra > 0 && route->fade_left == 0
+        && route->extra_played >= route->sink_rate * CP_REPLAY_GRACE) {
+        int64_t jump = available - target;
+        if (jump > route->extra) jump = route->extra;
+        if (jump > 0) {
+            read += (uint64_t)jump;
+            available -= jump;
+            route->average_fill -= (double)jump;
+            route->low_water -= (double)jump;
+            route->fade_jump = (uint32_t)jump;
+            route->fade_left = route->fade_frames;
+        }
+        // Whatever is left is a little fill above the cushion, which the
+        // loop below drains.
+        route->extra = 0;
+    }
+    if (route->extra > 0) route->extra_played += (double)frames;
     const int64_t held = target + route->extra;
 
     // The fill, smoothed over about a second. Block sizes make it jump up
@@ -471,60 +597,37 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
     }
     const double reach = fabs(step - 1.0) * 1.01;
 
-    const float *data = route->data;
-    const uint32_t mask = route->mask;
-    const uint32_t capacity = route->capacity;
-    double frac = route->frac;
-    uint32_t produced = 0;
-
-    while (produced < frames) {
-        if (available < taps) break;
-
-        if (route->locked) {
-            // Every frame as it is: the one in the middle of the filter.
-            int64_t count = available - taps + 1;
-            if (count > (int64_t)(frames - produced)) count = frames - produced;
-            for (int64_t i = 0; i < count; i++) {
-                const uint32_t index = (uint32_t)(read + centre + (uint64_t)i) & mask;
-                out[(produced + i) * 2] = data[(size_t)index * 2];
-                out[(produced + i) * 2 + 1] = data[(size_t)index * 2 + 1];
-            }
-            read += (uint64_t)count;
-            available -= count;
-            produced += (uint32_t)count;
-            continue;
+    route_cursor cursor = { read, available, route->frac, route->locked, relocking };
+    // While a crossfade runs, the same block from where the route was
+    // before the jump fades out under it. Both sides move in step, so the
+    // side behind is the same reading, fade_jump frames further back.
+    uint32_t fading = 0;
+    if (route->fade_left > 0) {
+        fading = frames < route->fade_left ? frames : route->fade_left;
+        route_cursor behind = cursor;
+        behind.read -= route->fade_jump;
+        behind.available += route->fade_jump;
+        const uint32_t behind_produced = route_produce(route, &behind, step, reach, route->fade_out, fading);
+        if (behind_produced < fading) memset(route->fade_out + (size_t)behind_produced * 2, 0,
+                                             (size_t)(fading - behind_produced) * 2 * sizeof(float));
+    }
+    const uint32_t produced = route_produce(route, &cursor, step, reach, out, frames);
+    read = cursor.read;
+    available = cursor.available;
+    if (cursor.locked && !route->locked) route->frames_locked = 0;
+    route->locked = cursor.locked;
+    if (fading > 0) {
+        // Equal power: the two sides are a fraction of a second apart and
+        // have little to do with each other, so this keeps the loudness.
+        const float total = (float)route->fade_frames;
+        const uint32_t done = route->fade_frames - route->fade_left;
+        for (uint32_t i = 0; i < fading && i < produced; i++) {
+            const float t = ((float)(done + i) + 0.5f) / total * (float)M_PI_2;
+            const float in = sinf(t), away = cosf(t);
+            out[i * 2] = out[i * 2] * in + route->fade_out[i * 2] * away;
+            out[i * 2 + 1] = out[i * 2 + 1] * in + route->fade_out[i * 2 + 1] * away;
         }
-
-        const uint32_t start = (uint32_t)read & mask;
-        const float *window = data + (size_t)start * 2;
-        if (start + (uint32_t)taps > capacity) {
-            // The filter's stretch of the ring wraps around its end.
-            const uint32_t first = capacity - start;
-            memcpy(route->window, window, (size_t)first * 2 * sizeof(float));
-            memcpy(route->window + (size_t)first * 2, data, (size_t)((uint32_t)taps - first) * 2 * sizeof(float));
-            window = route->window;
-        }
-        const double position = frac * filter->phases;
-        uint32_t row = (uint32_t)position;
-        if (row >= filter->phases) row = filter->phases - 1;
-        const float *coefficients = filter->rows + (size_t)row * filter->taps;
-        filter_apply(window, coefficients, coefficients + filter->taps, (float)(position - row),
-                     filter->taps, out + (size_t)produced * 2);
-        produced++;
-
-        frac += step;
-        uint32_t advance = (uint32_t)frac;
-        frac -= advance;
-        if (relocking && (frac < reach || frac > 1.0 - reach)) {
-            // On a whole sample, near enough: copy from here.
-            if (frac > 0.5) advance++;
-            frac = 0;
-            route->locked = 1;
-            route->frames_locked = 0;
-            relocking = 0;
-        }
-        read += advance;
-        available -= advance;
+        route->fade_left -= fading;
     }
 
     if (!route->locked) route->frames_resampling += produced;
@@ -532,13 +635,15 @@ static void route_read(cp_route *route, float *out, uint32_t frames) {
     if (produced < frames) {
         memset(out + (size_t)produced * 2, 0, (size_t)(frames - produced) * 2 * sizeof(float));
         route->primed = 0;
+        route->fade_left = 0;
         atomic_fetch_add_explicit(&route->underruns, 1, memory_order_relaxed);
         // Whatever is left is less than the filter needs.
         if (available > 0) read += (uint64_t)available;
     }
-    route->frac = frac;
+    route->frac = cursor.frac;
     atomic_store_explicit(&route->exact, route->locked, memory_order_relaxed);
-    atomic_store_explicit(&route->read_pos, read, memory_order_release);
+    atomic_store_explicit(&route->read_pos, read - (route->fade_left > 0 ? route->fade_jump : 0),
+                          memory_order_release);
 }
 
 // ---------------------------------------------------------------------------

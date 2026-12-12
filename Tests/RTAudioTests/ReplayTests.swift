@@ -113,6 +113,40 @@ private func blip(frames: Int, amplitude: Float = 0.5) -> [Float] {
         #expect(start != nil && start! < 1024 + 512 + 128)
     }
 
+    /// A video that starts while the output is still waking: the route
+    /// replays its start, and since the sound goes on with no silence to
+    /// give the delay back in, the route has to catch up on its own, or the
+    /// sound stays behind the picture for as long as the video plays.
+    @Test func aSoundThatGoesOnCatchesUpWithoutAClick() {
+        let source = cp_source_create_with_history(48_000)!
+        let sink = cp_sink_create()!
+        defer { cp_source_destroy(source); cp_sink_destroy(sink) }
+        var written = 0
+        for _ in 0..<30 {   // 0.3 s of sound until the output is up
+            write(source, sine(frequency: 440, rate: 48_000, start: written, frames: 512))
+            written += 512
+        }
+        let route = cp_route_create_replaying(48_000, 48_000, 1024, 48_000)!
+        defer { cp_route_destroy(route) }
+        cp_sink_attach(sink, route)
+        cp_source_attach(source, route)
+        var output: [Float] = []
+        for _ in 0..<300 {  // 3.2 s more, never silent
+            write(source, sine(frequency: 440, rate: 48_000, start: written, frames: 512))
+            written += 512
+            output += render(sink, frames: 512)
+        }
+        // Back to the cushion of a route that never replayed anything.
+        #expect(cp_route_fill(route) < 1024 + 512 + 64)
+        #expect(cp_route_underruns(route) == 0)
+        // And no click where it jumped: past the fade-in of the first block,
+        // no step between samples is steeper than the tone itself allows
+        // (0.5 * 2π * 440 / 48 000 ≈ 0.029, with room for the crossfade).
+        let left = stride(from: 0, to: output.count, by: 2).map { output[$0] }
+        let steepest = zip(left[1024...], left[1023...]).map { abs($0 - $1) }.max() ?? 0
+        #expect(steepest < 0.05)
+    }
+
     @Test func aSoundThatBeganLongAgoIsNotReplayed() {
         // Music that has played for seconds: a new output joins it where it is.
         let source = cp_source_create_with_history(48_000)!
